@@ -38,7 +38,9 @@
 #include "encoder.h"
 #include "util.h"
 #include "lame_global_flags.h"
+#include "quantize_pvt.h"
 #include "tables.h"
+#include "vector/lame_intrin.h"
 
 /**
  * @brief Checks that every table the search can choose maps to a table with
@@ -150,6 +152,65 @@ test_longest_pair(LAME_UNUSED void **state)
     assert_int_equal(longest, 36);
 }
 
+#if defined(HAVE_AVX2_INTRINSICS)
+/**
+ * @brief Compare both count1 prices and the stopping point with a scalar scan.
+ * @param state Unused CMocka fixture.
+ */
+static void
+test_count1_batches(LAME_UNUSED void **state)
+{
+    lame_t gf = lame_init();
+    int ix[SAMPLES_PER_GRANULE];
+    assert_non_null(gf);
+    assert_int_equal(lame_init_params(gf), 0);
+    if (vector_implementation(gf->internal_flags) < VECTOR_IMPL_AVX2) {
+        lame_close(gf);
+        skip();
+    }
+    for (int trial = 0; trial < 512; ++trial) {
+        int const pattern = trial & 255;
+        int const n = SAMPLES_PER_GRANULE - (trial < 256 ? 0 : 2 * (pattern % 8));
+        for (int i = 0; i < n; ++i)
+            ix[i] = (pattern >> (i % 8)) & 1;
+        if (trial < 256) {
+            /* Keep every eight-bit index aligned, including the all-zero key. */
+            ix[n - 1] = 1;
+        } else {
+            /* Move the end and the first group containing a larger magnitude. */
+            if (pattern % 3)
+                ix[pattern] = pattern & 1 ? 2 : IXMAX_VAL;
+            for (int i = 0; i < pattern % 35; ++i)
+                ix[n - 1 - i] = 0;
+        }
+
+        int end, a, b;
+        int const stop = count1_avx2(ix, n, gf->internal_flags->count1_lengths, &end, &a, &b);
+        int expected_end = n;
+        while (expected_end >= 2 && (ix[expected_end - 1] | ix[expected_end - 2]) == 0)
+            expected_end -= 2;
+        assert_int_equal(end, expected_end);
+        int price32 = 0, price33 = 0;
+        int i = end;
+        for (; i >= 8; i -= 8) {
+            int key = 0, peak = 0;
+            for (int j = i - 8; j < i; ++j) {
+                peak |= ix[j];
+                key = key * 2 + (ix[j] & 1);
+            }
+            if (peak > 1)
+                break;
+            price32 += t32l[key >> 4] + t32l[key & 15];
+            price33 += t33l[key >> 4] + t33l[key & 15];
+        }
+        assert_int_equal(stop, i);
+        assert_int_equal(a, price32);
+        assert_int_equal(b, price33);
+    }
+    lame_close(gf);
+}
+#endif
+
 int
 main(void)
 {
@@ -159,6 +220,9 @@ main(void)
         cmocka_unit_test(test_every_other_table_resolves_to_itself),
         cmocka_unit_test(test_region_lengths),
         cmocka_unit_test(test_longest_pair),
+#if defined(HAVE_AVX2_INTRINSICS)
+        cmocka_unit_test(test_count1_batches),
+#endif
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

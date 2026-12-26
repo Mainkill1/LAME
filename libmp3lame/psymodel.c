@@ -297,6 +297,34 @@ init_mask_add_max_values(void)
 
 
 /* addition of simultaneous masking   Naoki Shibata 2000/7 */
+#ifdef USE_FAST_LOG
+/**
+ * @internal
+ * @brief Cache integer levels for entire segments of the fast logarithm.
+ * @param gd Psychoacoustic constants for this encoder.
+ */
+static void
+init_mask_add(PsyConst_t *gd)
+{
+    /* fast_log2 interpolates linearly between adjacent table entries.
+     * Its extrema on each segment are at the endpoints, up to rounding.
+     * Leave more than a dozen ulps at level 9 for the interpolation and
+     * scaling. Near a level boundary, keep the original calculation. */
+    double const margin = 128 * FLT_EPSILON;
+    double lo = 0;
+    for (unsigned int i = 0; i < dimension_of(gd->mask_add); ++i) {
+        FLOAT const t = (FLOAT)(i + 1) / LOG2_SIZE;
+        FLOAT const end = i < LOG2_SIZE ? 1 + t : 2 * t;
+        double const hi = FAST_LOG10_X(end, 16.0f);
+        int const level = (int)lo;
+        gd->mask_add[i] = UINT8_MAX;
+        if (level <= I1LIMIT && (i == 0 || lo > level + margin) && hi < level + 1 - margin)
+            gd->mask_add[i] = (uint8_t)level;
+        lo = hi;
+    }
+}
+#endif
+
 /**
  * \brief Combine two masking contributions.
  *
@@ -310,7 +338,7 @@ init_mask_add_max_values(void)
  * Naoki Shibata, 2000.
  */
 inline static FLOAT
-vbrpsy_mask_add(FLOAT m1, FLOAT m2, int b, int delta)
+vbrpsy_mask_add(PsyConst_t const *gd, FLOAT m1, FLOAT m2, int b, int delta)
 {
     static const FLOAT table2[] = {
         1.33352 * 1.33352, 1.35879 * 1.35879, 1.38454 * 1.38454, 1.39497 * 1.39497,
@@ -332,7 +360,7 @@ vbrpsy_mask_add(FLOAT m1, FLOAT m2, int b, int delta)
             return m1 + m2;
         }
         else {
-            int     i = (int) (FAST_LOG10_X(ratio, 16.0f));
+            int const i = mask_add_index(gd, ratio);
             return (m1 + m2) * table2[i];
         }
     }
@@ -1181,7 +1209,7 @@ vbrpsy_compute_masking_s(lame_internal_flags * gfc, const FLOAT(*fftenergy_s)[HB
             dd += mask_idx_s[kk];
             dd_n += 1;
             x = gds->s3[j] * eb[kk] * tab[mask_idx_s[kk]];
-            ecb = vbrpsy_mask_add(ecb, x, kk - b, delta);
+            ecb = vbrpsy_mask_add(gfc->cd_psy, ecb, x, kk - b, delta);
             ++j, ++kk;
         }
         dd = (1 + 2 * dd) / (2 * dd_n);
@@ -1253,7 +1281,7 @@ vbrpsy_compute_masking_l(lame_internal_flags * gfc, const FLOAT fftenergy[HBLKSI
             dd += mask_idx_l[kk];
             dd_n += 1;
             x = gdl->s3[k] * eb_l[kk] * tab[mask_idx_l[kk]];
-            t = vbrpsy_mask_add(ecb, x, kk - b, delta);
+            t = vbrpsy_mask_add(gfc->cd_psy, ecb, x, kk - b, delta);
             ecb = t;
             ++k, ++kk;
         }
@@ -2165,6 +2193,9 @@ psymodel_init(lame_global_flags const *gfp)
     if (gd == 0)
         return -1;
     gfc->cd_psy = gd;
+#ifdef USE_FAST_LOG
+    init_mask_add(gd);
+#endif
 
     gd->force_short_block_calc = gfp->experimentalZ;
 

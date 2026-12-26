@@ -40,6 +40,30 @@ void    L3psycho_anal_vbr(lame_internal_flags * gfc,
 
 int     psymodel_init(lame_global_flags const* gfp);
 
+/**
+ * @internal
+ * @brief Select the masking level of two nearby partitions.
+ * @param gd Psychoacoustic constants for this encoder.
+ * @param ratio Larger contribution divided by the smaller, in [1, ma_max_i1).
+ * @return Truncated value of 16 times the base-10 logarithm.
+ */
+static inline int
+mask_add_index(PsyConst_t const *gd, FLOAT ratio)
+{
+#ifdef USE_FAST_LOG
+    /* The exponent and leading fraction bits select the fast_log2 segment. */
+    uint32_t bits;
+    memcpy(&bits, &ratio, sizeof(bits));
+    unsigned int const segment = (bits >> (23 - LOG2_SIZE_L2)) - 127u * LOG2_SIZE;
+    int const level = gd->mask_add[segment & (2 * LOG2_SIZE - 1)];
+    if (level != UINT8_MAX)
+        return level;
+#else
+    (void)gd;
+#endif
+    return (int)FAST_LOG10_X(ratio, 16.0f);
+}
+
 
 /**
  * \brief How far a long-block threshold may rise above the threshold of the

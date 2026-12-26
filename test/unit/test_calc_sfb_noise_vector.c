@@ -6,8 +6,8 @@
  * calc_sfb_noise_x34 returns one number: a sum of squared quantization
  * errors. So there is no output array to compare, as in the quantize_lines
  * test. The sum is a floating-point reduction. Its last bit depends on the
- * order of the additions. This routine has a single vector tier (SSE2). The
- * wider tiers give no gain here. See @ref vector_dispatch.
+ * order of the additions. Short-table lookups must give the same float as
+ * the SSE2 implementation, including on bands with a partial final block.
  *
  * The SSE2 tier must match a reference to within float rounding. The
  * reference sums in double. So the order of its additions hardly matters,
@@ -43,6 +43,7 @@
 #include "util.h"
 #include "quantize_pvt.h"
 #include "vector/lame_intrin.h"
+#include "test_cpu_probe.h"
 
 #define MAX_BW 576
 
@@ -181,6 +182,59 @@ test_reference_can_disagree(LAME_UNUSED void **state)
     }
 }
 
+#if defined(LAME_SSE2_BASELINE_MATH) &&                                                            \
+    (defined(HAVE_AVX2_INTRINSICS) || defined(HAVE_AVX512_INTRINSICS))
+typedef FLOAT (*noise_function)(const FLOAT *, const FLOAT *, unsigned int, FLOAT, FLOAT,
+                                const FLOAT *, const FLOAT *);
+
+/**
+ * @brief Compare all supported indices and every band length with SSE2.
+ * @param fn Noise function using register lookups.
+ * @param entries Number of adjustments and reconstruction values in registers.
+ */
+static void
+check_short_table(noise_function fn, int entries)
+{
+    FLOAT xr[MAX_BW], xr34[MAX_BW];
+    for (int i = 0; i < MAX_BW; ++i) {
+        int const k = (i * 13) % entries;
+        /* Exercise both sides of a quantizer boundary and the last legal index. */
+        FLOAT const midpoint = (k + 1) - adj_t[k];
+        xr34[i] = k + 1 == entries ? (FLOAT)k : nextafterf(midpoint, i & 4 ? 0.f : FLOAT_MAX);
+        xr[i] = ((i & 1) ? -1.f : 1.f) * (FLOAT)((i * 7) % 43) / 7.f;
+    }
+    for (unsigned int bw = 0; bw <= MAX_BW; ++bw) {
+        FLOAT const expected = calc_sfb_noise_x34_sse2(xr, xr34, bw, 0.85f, 1.f, adj_t, pw43_t);
+        FLOAT const actual = fn(xr, xr34, bw, 0.85f, 1.f, adj_t, pw43_t);
+        assert_memory_equal(&expected, &actual, sizeof(actual));
+    }
+}
+
+/**
+ * @brief Exercise every short-table path the processor can run.
+ * @param state Unused CMocka fixture.
+ */
+static void
+test_short_tables(LAME_UNUSED void **state)
+{
+    int tested = 0;
+# if defined(HAVE_AVX2_INTRINSICS)
+    if (have_avx2()) {
+        check_short_table(calc_sfb_noise_x34_avx2, 8);
+        ++tested;
+    }
+# endif
+# if defined(HAVE_AVX512_INTRINSICS)
+    if (have_avx512()) {
+        check_short_table(calc_sfb_noise_x34_avx512, 32);
+        ++tested;
+    }
+# endif
+    if (!tested)
+        skip();
+}
+#endif
+
 int
 main(void)
 {
@@ -189,6 +243,10 @@ main(void)
         cmocka_unit_test(test_index_boundaries),
         cmocka_unit_test(test_all_zero),
         cmocka_unit_test(test_reference_can_disagree),
+#if defined(LAME_SSE2_BASELINE_MATH) &&                                                            \
+    (defined(HAVE_AVX2_INTRINSICS) || defined(HAVE_AVX512_INTRINSICS))
+        cmocka_unit_test(test_short_tables),
+#endif
     };
     tables_init();
     return cmocka_run_group_tests(tests, NULL, NULL);

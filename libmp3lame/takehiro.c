@@ -864,14 +864,21 @@ noquant_count_bits(lame_internal_flags const *const gfc,
     if (prev_noise)
         prev_noise->sfb_count1 = 0;
 
-    /* Determine count1 region */
-    for (; i > 1; i -= 2)
-        if (ix[i - 1] | ix[i - 2])
-            break;
-    gi->huffman.count1 = i;
+    /* Trim zero pairs, then count complete groups of eight binary values. */
+#if defined(HAVE_AVX2_INTRINSICS)
+    if (i >= TABLE_SEARCH_VECTOR_MIN && vector_implementation(gfc) >= VECTOR_IMPL_AVX2) {
+        i = count1_avx2(ix, i, gfc->count1_lengths, &gi->huffman.count1, &a1, &a2);
+    } else
+#endif
+    {
+        for (; i > 1; i -= 2)
+            if (ix[i - 1] | ix[i - 2])
+                break;
+        gi->huffman.count1 = i;
+        a1 = a2 = 0;
+    }
 
-    /* Determines the number of bits to encode the quadruples. */
-    a1 = a2 = 0;
+    /* Finish at quadruple precision, including a partial vector. */
     for (; i > 3; i -= 4) {
         int x4 = ix[i-4];
         int x3 = ix[i-3];
@@ -1025,12 +1032,28 @@ enum { ESC16 = 0, ESC24 = 4 };
 
 /**
  * @internal
- * @brief Arrange all 16 base code lengths of a pair together.
- * @param gfc The encoder that owns the lookup table.
+ * @brief Prepare the count1 prices and the 16 base code lengths of each pair.
+ * @param gfc The encoder that owns the lookup tables.
  */
 static void
 init_huffman_costs(lame_internal_flags *gfc)
 {
+#if defined(HAVE_AVX2_INTRINSICS)
+    if (vector_implementation(gfc) >= VECTOR_IMPL_AVX2) {
+        /* movemask puts the first magnitude in the least significant bit.
+         * The two Huffman tables number each quadruple in the other order. */
+        for (unsigned int key = 0; key < dimension_of(gfc->count1_lengths); ++key) {
+            unsigned int a = 0, b = 0;
+            for (int bit = 0; bit < 4; ++bit) {
+                a = 2 * a + ((key >> bit) & 1);
+                b = 2 * b + ((key >> (bit + 4)) & 1);
+            }
+            int const lo = t32l[a] + t32l[b];
+            int const hi = t33l[a] + t33l[b];
+            gfc->count1_lengths[key] = (uint16_t)(lo + (hi << COUNT1_SHIFT));
+        }
+    }
+#endif
     for (int slot = 0; slot < 16; ++slot) {
         int const table = slot == ESC16 ? 16 : slot == ESC24 ? 24 : slot;
         /* Table 14 contributes search lengths but has no codewords. */

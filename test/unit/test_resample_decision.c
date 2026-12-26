@@ -176,15 +176,18 @@ test_equal_rates_encode(LAME_UNUSED void **state)
 static void
 check_channel_history(int in_rate, int out_rate)
 {
-    static const int blocks[] = { 1, 17, 15, 2, 33, 31, 32, 64, 7 };
+    static const int blocks[] = { 1, 17, 15, 2, 33, 31, 32, 64, 7, 257, 113, 333, 1, 5 };
     lame_t session[3];
-    sample_t left[64], right[64];
+    sample_t left[333], right[333];
     size_t i, b;
     int ch, distinct = 0;
 
     for (i = 0; i < dimension_of(session); ++i) {
         session[i] = lame_init();
         assert_non_null(session[i]);
+        /* Keep the two mono references on the single-output filter. */
+        if (i != 0)
+            assert_int_equal(lame_set_vector_routines(session[i], "none"), 0);
         assert_int_equal(lame_set_num_channels(session[i], i == 0 ? 2 : 1), 0);
         assert_int_equal(lame_set_in_samplerate(session[i], in_rate), 0);
         assert_int_equal(lame_set_out_samplerate(session[i], out_rate), 0);
@@ -237,6 +240,9 @@ test_channel_history(LAME_UNUSED void **state)
     check_channel_history(48000, 24000);
     check_channel_history(22050, 44100);
     check_channel_history(44101, 44100);
+    check_channel_history(64000, 12000);
+    check_channel_history(48000, 8000);
+    check_channel_history(44100, 22050);
 }
 
 /**

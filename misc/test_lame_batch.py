@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 HERE = Path(__file__).resolve().parent
@@ -53,6 +54,39 @@ class ConvertTest(unittest.TestCase):
         subprocess.run([LAME, "--quiet", "-b", "64", "--resample", "22.05", WAVE, ref],
                        check=True)
         self.assertEqual((self.output / "testcase.mp3").read_bytes(), ref.read_bytes())
+
+    @unittest.skipUnless(shutil.which("ffprobe") and shutil.which("ffmpeg"), "requires FFmpeg")
+    def test_standard_headers_match_probe(self):
+        from lame_batch import decoder_command, inspect, probe
+
+        formats = [("16.flac", ["-c:a", "flac", "-sample_fmt", "s16"]),
+                   ("24.flac", ["-c:a", "flac", "-sample_fmt", "s32"])]
+        codecs = subprocess.check_output(["ffmpeg", "-v", "error", "-encoders"])
+        if b"libvorbis" in codecs:
+            formats.append(("mono.ogg", ["-c:a", "libvorbis", "-ac", "1"]))
+        for name, options in formats:
+            with self.subTest(name=name):
+                src = self.source / name
+                subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", WAVE, *options, src],
+                               check=True)
+                expected = probe(src)
+                track = (src, self.output / "track.mp3")
+                with patch("lame_batch.probe", side_effect=AssertionError("extra ffprobe process")):
+                    duration, _, _, command = inspect(track)
+                self.assertAlmostEqual(duration, float(expected["duration"]), delta=1e-6)
+                self.assertEqual(command, decoder_command(src, expected))
+
+                # A truncated header or unmatched last page must use the general probe.
+                data = src.read_bytes()
+                if name.endswith(".ogg"):
+                    end = data.rindex(b"OggS")
+                    data = data[:end + 14] + bytes([data[end + 14] ^ 1]) + data[end + 15:]
+                else:
+                    data = data[:25]
+                src.write_bytes(data)
+                with patch("lame_batch.probe", return_value=expected) as fallback:
+                    inspect(track)
+                    fallback.assert_called_once_with(src)
 
     @unittest.skipUnless(shutil.which("ffprobe") and shutil.which("ffmpeg"), "requires FFmpeg")
     def test_local_recordings_match_direct(self):

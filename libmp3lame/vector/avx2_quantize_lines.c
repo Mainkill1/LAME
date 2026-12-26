@@ -92,4 +92,60 @@ quantize_lines_xrpow_avx2(unsigned int l, FLOAT istep, const FLOAT * xr, int *ix
     }
 }
 
+/**
+ * @internal
+ * @brief Reconstruct four magnitudes from 8 register entries.
+ * @param x Scaled magnitudes. Both indices must fit the short table.
+ * @param adj Rounding adjustments.
+ * @param recon Reconstruction values multiplied by the trial step.
+ * @return Four positive or zero reconstructed magnitudes.
+ */
+static inline AVX2_FUNCTION __m128
+reconstruct4_avx2(__m128 x, __m256 adj, __m256 recon)
+{
+    __m256i const index = _mm256_castsi128_si256(_mm_cvttps_epi32(x));
+    __m128 const a = _mm256_castps256_ps128(_mm256_permutevar8x32_ps(adj, index));
+    __m256i const code = _mm256_castsi128_si256(_mm_cvttps_epi32(_mm_add_ps(x, a)));
+    return _mm256_castps256_ps128(_mm256_permutevar8x32_ps(recon, code));
+}
+
+/**
+ * @internal
+ * @brief Calculate band noise with 8-entry tables and the SSE2 reduction.
+ * @param xr,xr34 Spectral values and their absolute magnitudes to the 3/4 power.
+ * @param bw Number of spectral lines.
+ * @param sfpow,sfpow34 Reconstruction and quantization scales.
+ * @param adj,pw43 Adjustment and power tables, including index zero.
+ * @return Sum of squared errors.
+ */
+AVX2_FUNCTION FLOAT
+calc_sfb_noise_x34_avx2(const FLOAT *xr, const FLOAT *xr34, unsigned int bw, FLOAT sfpow,
+                        FLOAT sfpow34, const FLOAT *adj, const FLOAT *pw43)
+{
+    __m128 const abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+    __m128 const scale = _mm_set1_ps(sfpow34);
+    __m256 const step = _mm256_set1_ps(sfpow);
+    __m256 const adjustment = _mm256_loadu_ps(adj);
+    __m256 const recon = _mm256_mul_ps(step, _mm256_loadu_ps(pw43));
+    __m128 acc = _mm_setzero_ps();
+
+    for (; bw >= 4; bw -= 4) {
+        __m128 const x = _mm_mul_ps(_mm_loadu_ps(xr34), scale);
+        __m128 const p = reconstruct4_avx2(x, adjustment, recon);
+        __m128 const d = _mm_sub_ps(_mm_and_ps(_mm_loadu_ps(xr), abs_mask), p);
+        acc = _mm_add_ss(acc, hsum_pinned_sse2(_mm_mul_ps(d, d)));
+        xr += 4;
+        xr34 += 4;
+    }
+    if (bw) {
+        __m128i const keep = _mm_cmpgt_epi32(_mm_set1_epi32((int)bw), _mm_setr_epi32(0, 1, 2, 3));
+        __m128 const x = _mm_mul_ps(_mm_maskload_ps(xr34, keep), scale);
+        __m128 const p = reconstruct4_avx2(x, adjustment, recon);
+        __m128 const mag = _mm_and_ps(_mm_maskload_ps(xr, keep), abs_mask);
+        __m128 const d = _mm_and_ps(_mm_sub_ps(mag, p), _mm_castsi128_ps(keep));
+        acc = _mm_add_ss(acc, hsum_pinned_sse2(_mm_mul_ps(d, d)));
+    }
+    return _mm_cvtss_f32(acc);
+}
+
 #endif /* HAVE_AVX2_INTRINSICS */

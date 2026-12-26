@@ -565,6 +565,54 @@ gcd(int i, int j)
     return j ? gcd(j, i % j) : i;
 }
 
+#if defined(LAME_SSE2_BASELINE_MATH)
+enum { RESAMPLE_GROUP = 4 };
+
+/**
+ * @internal
+ * @brief Convolve independent output windows in parallel, in tap order.
+ * @param out Destination buffers.
+ * @param start First destination index.
+ * @param src Current input block for each channel.
+ * @param channels Number of channels, one or two.
+ * @param pos First input index of each complete window.
+ * @param windows Coefficients for the corresponding fractional phases.
+ * @param taps Coefficient count per window.
+ * @param count Number of valid outputs per channel, at most RESAMPLE_GROUP.
+ */
+# if !defined(__clang__)
+__attribute__((optimize("no-associative-math")))
+# endif
+static void
+resample_group(sample_t *const out[2], int start, const sample_t *const src[2], int channels,
+               const int *pos, const sample_t *const *windows, int taps, int count)
+{
+# if defined(__clang__)
+#  pragma clang fp reassociate(off)
+# endif
+    /* Allow parallel operations across outputs, keeping each sum in the
+     * same order as the loop that also handles input from the history. */
+    FLOAT sum[2][RESAMPLE_GROUP] = { { 0 } };
+    if (channels == 2) {
+        for (int t = 0; t < taps; ++t)
+            for (int p = 0; p < RESAMPLE_GROUP; ++p) {
+                FLOAT const coeff = windows[p][t];
+                sum[0][p] += src[0][pos[p] + t] * coeff;
+                sum[1][p] += src[1][pos[p] + t] * coeff;
+            }
+    } else {
+        for (int t = 0; t < taps; ++t)
+            for (int p = 0; p < RESAMPLE_GROUP; ++p)
+                sum[0][p] += src[0][pos[p] + t] * windows[p][t];
+    }
+    for (int ch = 0; ch < channels; ++ch) {
+        if (count == RESAMPLE_GROUP)
+            memcpy(out[ch] + start, sum[ch], sizeof(sum[ch]));
+        else
+            memcpy(out[ch] + start, sum[ch], count * sizeof(sample_t));
+    }
+}
+#endif
 
 /**
  * @internal
@@ -587,6 +635,11 @@ fill_buffer_resample(lame_internal_flags *gfc, sample_t *const mfbuf[2], int des
     int taps;
     FLOAT   offset;
     int     i, j = 0, k;
+#if defined(LAME_SSE2_BASELINE_MATH)
+    int pos[RESAMPLE_GROUP], pending = 0;
+    const sample_t *windows[RESAMPLE_GROUP];
+    int const batch = vector_implementation(gfc) >= VECTOR_IMPL_SSE2;
+#endif
     int     filter_l;
     FLOAT   fcn, intratio;
     int const mf_size = esv->mf_size;
@@ -608,8 +661,8 @@ fill_buffer_resample(lame_internal_flags *gfc, sample_t *const mfbuf[2], int des
 
     if (esv->blackfilt == NULL) {
         /* At most (2 * BPC + 1) windows of RESAMPLE_HELD_INPUT samples. */
-        size_t const windows = 2 * bpc + 1;
-        esv->blackfilt = lame_calloc(sample_t, windows * taps);
+        size_t const window_count = 2 * bpc + 1;
+        esv->blackfilt = lame_calloc(sample_t, window_count * taps);
         if (esv->blackfilt == NULL) {
             ERRORF(gfc, "Error: can't allocate resample buffers\n");
             return -1;
@@ -629,6 +682,9 @@ fill_buffer_resample(lame_internal_flags *gfc, sample_t *const mfbuf[2], int des
         }
     }
 
+    /* All windows in this call, including the last partial group, use
+     * the same starting time. Advance it once after filtering. */
+    double const itime = esv->itime;
     /* time of j'th element in inbuf = itime + j/ifreq; */
     /* time of k'th element in outbuf   =  j/ofreq */
     for (k = 0; k < desired_len; k++) {
@@ -636,7 +692,7 @@ fill_buffer_resample(lame_internal_flags *gfc, sample_t *const mfbuf[2], int des
         int joff;
         sample_t const *window;
 
-        j = floor(time0 - esv->itime);
+        j = floor(time0 - itime);
 
         /* check if we need more input data */
         if ((filter_l + j - filter_l / 2) >= len)
@@ -644,7 +700,7 @@ fill_buffer_resample(lame_internal_flags *gfc, sample_t *const mfbuf[2], int des
 
         /* blackman filter.  by default, window centered at j+.5(filter_l%2) */
         /* but we want a window centered at time0.   */
-        offset = (time0 - esv->itime - (j + .5 * (filter_l % 2)));
+        offset = (time0 - itime - (j + .5 * (filter_l % 2)));
         /* offset is bounded to [-0.5, +0.5) by construction, so joff below
            always selects one of the 2*bpc + 1 precomputed windows
            in the table: for a non-integer resample ratio filter_l is odd, making
@@ -661,6 +717,19 @@ fill_buffer_resample(lame_internal_flags *gfc, sample_t *const mfbuf[2], int des
         window = esv->blackfilt + joff * taps;
         /* The last tap bounds all reads from the current input block. */
         assert(j + filter_l - filter_l / 2 < len);
+#if defined(LAME_SSE2_BASELINE_MATH)
+        if (batch && j >= filter_l / 2) {
+            /* From here on all taps come from this input block. */
+            pos[pending] = j - filter_l / 2;
+            windows[pending] = window;
+            if (++pending == RESAMPLE_GROUP) {
+                resample_group(mfbuf, mf_size + k + 1 - pending, inbuf, cfg->channels_out, pos,
+                               windows, taps, pending);
+                pending = 0;
+            }
+            continue;
+        }
+#endif
         for (ch = 0; ch < cfg->channels_out; ++ch) {
             FLOAT value = 0;
             sample_t const *const history = esv->inbuf_old[ch];
@@ -677,9 +746,21 @@ fill_buffer_resample(lame_internal_flags *gfc, sample_t *const mfbuf[2], int des
         }
     }
 
+#if defined(LAME_SSE2_BASELINE_MATH)
+    if (pending) {
+        /* Repeat a known complete window in unused lanes. Never read or
+         * publish an extra sample when the input ends between groups. */
+        for (int p = pending; p < RESAMPLE_GROUP; ++p) {
+            pos[p] = pos[0];
+            windows[p] = windows[0];
+        }
+        resample_group(mfbuf, mf_size + k - pending, inbuf, cfg->channels_out, pos, windows, taps,
+                       pending);
+    }
+#endif
     /* Retain the input needed by the next window, including partial blocks. */
     *num_used = Min(len, filter_l + j - filter_l / 2);
-    esv->itime += *num_used - k * resample_ratio;
+    esv->itime = itime + (*num_used - k * resample_ratio);
 
     for (ch = 0; ch < cfg->channels_out; ++ch) {
         sample_t *const history = esv->inbuf_old[ch];
@@ -1465,9 +1546,6 @@ disable_FPE(void)
  *
  ***********************************************************************/
 
-
-#define LOG2_SIZE       (512)
-#define LOG2_SIZE_L2    (9)
 
 static ieee754_float32_t log_table[LOG2_SIZE + 1];
 

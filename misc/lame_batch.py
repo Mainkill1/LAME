@@ -3,8 +3,8 @@
 
     python3 misc/lame_batch.py --encoder ./frontend/lame -j 8 -V2 -o mp3 album
 
-Uses the Python 3.9+ standard library. FLAC and Vorbis also need ffprobe and
-ffmpeg on PATH. A destination must support hard links for atomic publication.
+Uses the Python 3.9+ standard library. FLAC and Vorbis use ffmpeg and
+ffprobe for fallback detection. A destination must support hard links for atomic publication.
 The converter never deletes inputs or replaces an existing MP3. Completed
 tracks stay in place if a different track fails.
 """
@@ -64,6 +64,55 @@ def probe(source):
     return streams[0]
 
 
+def header_info(source):
+    """Read common single-stream headers. Leave other layouts to ffprobe."""
+    with source.open("rb") as src:
+        head = src.read(58)
+        if len(head) != 58:
+            return None
+        if head[:4] == b"fLaC" and head[4] in (0, 128) and head[5:8] == b"\0\0\x22":
+            # The first metadata block is the 34-byte FLAC STREAMINFO.
+            # Rate, channels minus one, depth minus one and sample count
+            # occupy 20, 3, 5 and 36 consecutive bits.
+            fields = int.from_bytes(head[18:26], "big")
+            rate = fields >> 44
+            channels = ((fields >> 41) & 7) + 1
+            depth = ((fields >> 36) & 31) + 1
+            samples = fields & ((1 << 36) - 1)
+            if rate and samples and channels <= 2 and depth in (16, 24):
+                return {"codec_name": "flac", "channels": channels,
+                        "bits_per_raw_sample": str(depth), "duration": samples / rate}
+            return None
+
+        # Accept a single 30-byte Vorbis identification packet on the
+        # opening page and an end page from the same logical stream.
+        if (head[:14] != b"OggS\x00\x02" + bytes(8) or head[18:22] != bytes(4)
+                or head[26:39] != b"\x01\x1e\x01vorbis" + bytes(4) or head[57] != 1):
+            return None
+        channels = head[39]
+        rate = int.from_bytes(head[40:44], "little")
+        if channels not in (1, 2) or not rate:
+            return None
+        # A page has a 27-byte header and at most 255 segments, each
+        # described by one byte and containing at most 255 payload bytes.
+        max_page = 27 + 255 * 256
+        src.seek(max(len(head), os.fstat(src.fileno()).st_size - max_page))
+        tail = src.read(max_page)
+        pos = tail.rfind(b"OggS")
+        if pos < 0 or len(tail) - pos < 27:
+            return None
+        page = tail[pos:]
+        if page[4:6] not in (b"\x00\x04", b"\x00\x05") or page[14:18] != head[14:18]:
+            return None
+        end = 27 + page[26]
+        if not page[26] or end + sum(page[27:end]) != len(page):
+            return None
+        samples = int.from_bytes(page[6:14], "little", signed=True)
+        if samples > 0:
+            return {"codec_name": "vorbis", "channels": channels, "duration": samples / rate}
+        return None
+
+
 def decoder_command(source, info):
     """Decode to a WAV pipe with the input rate, channels and sample precision."""
     if info["codec_name"] == "vorbis":
@@ -86,7 +135,7 @@ def inspect(track):
     source, dest = track
     if source.suffix.lower() == ".wav":
         return source.stat().st_size / 176400, source, dest, None
-    info = probe(source)
+    info = header_info(source) or probe(source)
     if info.get("channels") not in (1, 2):
         raise ValueError(f"Expected mono or stereo input: {source}")
     duration = info.get("duration", "N/A")
@@ -131,7 +180,7 @@ def main():
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
     parser = argparse.ArgumentParser(
         description="Convert WAV, FLAC and Ogg Vorbis to MP3. Existing outputs are never replaced.",
-        epilog="FLAC and Vorbis require ffprobe and ffmpeg. Source metadata is not copied.",
+        epilog="FLAC and Vorbis use ffmpeg and fall back to ffprobe for other headers. Source tags are omitted.",
     )
     parser.add_argument("--encoder", type=Path, required=True, help="path to this build's LAME CLI")
     parser.add_argument("-o", "--output-dir", type=Path, required=True)

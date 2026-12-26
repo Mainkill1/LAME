@@ -77,21 +77,6 @@ noise_block_sse2(__m128i l3, __m128 vsfpow, __m128 absxr, const FLOAT * const pw
     return _mm_sub_ps(absxr, _mm_mul_ps(vsfpow, p));
 }
 
-/* (s0+s2)+(s1+s3), the pinned association, in lane 0.  Kept in a register and
-   accumulated with _mm_add_ss rather than reduced to a scalar and added with C's
-   +=, because -ffast-math reassociates a scalar float accumulator - and does it
-   differently in the SSE2 and AVX2 translation units, which would make the two
-   tiers' output differ per CPU.  An add_ss chain it leaves in the order written,
-   so the association is pinned by the source, not by a compiler flag (which
-   would also touch the FFT butterflies sharing this library). */
-static SSE_FUNCTION __m128
-hsum_pinned_sse2(__m128 sq)
-{
-    __m128 const lo = _mm_add_ps(sq, _mm_movehl_ps(sq, sq));  /* {s0+s2, s1+s3, ..} */
-
-    return _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, _MM_SHUFFLE(1, 1, 1, 1)));
-}
-
 SSE_FUNCTION FLOAT
 calc_sfb_noise_x34_sse2(const FLOAT * xr, const FLOAT * xr34, unsigned int bw,
                         FLOAT sfpow, FLOAT sfpow34, const FLOAT * const adj,

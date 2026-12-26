@@ -74,9 +74,8 @@ fht_SSE2(FLOAT* , int);
  */
 
 /* The largest value in the region - exactly, as long as that is at most
- * IXMAX_VAL, and some larger number otherwise.  The vector form compares
- * sixteen bits at a time and so cannot tell 40000 from 32767, which is the
- * whole reason it is quick; the only caller asks "<= 15", "> IXMAX_VAL" and
+ * IXMAX_VAL, and some larger number otherwise.  Both vector forms narrow
+ * to sixteen bits for the final reduction. The caller asks "<= 15", "> IXMAX_VAL" and
  * a linbits bucket, and 32767 answers all three the way the true value
  * would.  A wider caller would need a different routine, hence the assertion
  * on IXMAX_VAL where these are used.
@@ -86,6 +85,13 @@ ix_max_sse2(const int *ix, const int *end);
 
 int
 ix_max_avx2(const int *ix, const int *end);
+
+/* Table 32 needs at most 144 * 10 bits per granule, so its sum stays
+ * in 11 bits. Table 33 needs at most 16 bits per two quadruples, so
+ * each packed lookup fits in uint16_t. Accumulate in uint32_t. */
+enum { COUNT1_SHIFT = 11 };
+
+int count1_avx2(const int *ix, int n, const uint16_t *lengths, int *end, int *bits32, int *bits33);
 
 /* Sums largetbl[] over the region's pairs and reports how many values had to
  * be clamped to 15.  The linbits each clamp costs are the caller's to add:
@@ -161,15 +167,22 @@ quantize_lines_xrpow_avx512(unsigned int l, FLOAT istep, const FLOAT *xr, int *i
  *  bitstream-identity one.  bw is the band width in values; adj is adj43[] and
  *  pw43 is pow43[].
  *
- *  SSE2 only, and it is the widest form this routine carries on any
- *  architecture: neither an AVX2 nor an AVX-512 tier repaid itself here, both
- *  having been written and measured - see @ref vector_dispatch for the numbers
- *  and for why the width buys so little on this shape.
+ *  The short-table versions keep the same four-element reduction. The
+ *  caller must bound BOTH indices, before and after the adjustment, to
+ *  [0,8) for AVX2 or [0,32) for AVX-512. The extra lanes are table space.
  */
 FLOAT
 calc_sfb_noise_x34_sse2(const FLOAT *xr, const FLOAT *xr34, unsigned int bw,
                         FLOAT sfpow, FLOAT sfpow34, const FLOAT *adj,
                         const FLOAT *pw43);
+
+FLOAT
+calc_sfb_noise_x34_avx2(const FLOAT *xr, const FLOAT *xr34, unsigned int bw, FLOAT sfpow,
+                        FLOAT sfpow34, const FLOAT *adj, const FLOAT *pw43);
+
+FLOAT
+calc_sfb_noise_x34_avx512(const FLOAT *xr, const FLOAT *xr34, unsigned int bw, FLOAT sfpow,
+                          FLOAT sfpow34, const FLOAT *adj, const FLOAT *pw43);
 
 
 #endif

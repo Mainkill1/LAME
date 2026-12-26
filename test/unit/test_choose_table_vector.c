@@ -132,9 +132,8 @@ ref_from3(const int *ix, int n, int xlen, unsigned int sums[3])
  * @brief Checks that the vector maximum agrees with a scalar maximum at every
  *        length.
  *
- * The lengths run from the shortest possible region to more than two full
- * vector blocks. So the test covers the block loop, its remainder, and the
- * case where the block loop does not run at all.
+ * Exercise every legal length, including overlapping final blocks and
+ * regions too short to fill a single vector.
  */
 static void
 test_ix_max_lengths(LAME_UNUSED void **state)
@@ -142,7 +141,7 @@ test_ix_max_lengths(LAME_UNUSED void **state)
     int     ix[MAX_LEN];
     int     n;
 
-    for (n = 2; n <= 80; n += 2) {
+    for (n = 2; n <= MAX_LEN; n += 2) {
         fill_pattern(ix, n, 8000, (unsigned int) n + 1u);
         assert_int_equal(ix_max_sse2(ix, ix + n), ref_max(ix, n));
         if (have_avx2())

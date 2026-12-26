@@ -1,8 +1,7 @@
 /**
  * @file
  * @ingroup unit_tests
- * @brief Unit tests for turning perceptual entropy into bits
- *        (libmp3lame/quantize_pvt.c).
+ * @brief Unit tests for masking levels and perceptual bit allocation.
  *
  * The encoder multiplies the perceptual entropy by a factor. This factor
  * divides by a smoothed sum, and the sum can be near zero. So the entropy
@@ -31,6 +30,44 @@
 #include "lame_global_flags.h"
 #include "quantize_pvt.h"
 #include "reservoir.h"
+#include "psymodel.h"
+
+#ifdef USE_FAST_LOG
+/**
+ * @brief Compare every binary32 ratio used for close maskers with the original logarithm.
+ * @param state Unused CMocka fixture.
+ */
+static void
+test_mask_add_indices(LAME_UNUSED void **state)
+{
+    lame_t gf = lame_init();
+    assert_non_null(gf);
+    assert_int_equal(lame_init_params(gf), 0);
+    PsyConst_t const *const gd = gf->internal_flags->cd_psy;
+    assert_non_null(gd);
+    FLOAT const limit = (FLOAT)pow(10.0, 9.0 / 16.0);
+    unsigned int cached = 0, fallback = 0;
+    for (size_t i = 0; i < dimension_of(gd->mask_add); ++i) {
+        if (gd->mask_add[i] == UINT8_MAX)
+            ++fallback;
+        else
+            ++cached;
+    }
+    assert_true(cached && fallback);
+    for (uint32_t bits = UINT32_C(0x3f800000); bits < UINT32_C(0x40800000); ++bits) {
+        FLOAT ratio;
+        memcpy(&ratio, &bits, sizeof(bits));
+        if (ratio >= limit)
+            break;
+        int const expected = (int)FAST_LOG10_X(ratio, 16.0f);
+        int const actual = mask_add_index(gd, ratio);
+        if (actual != expected)
+            fail_msg("Ratio %g (%u) chose %d, expected %d", (double)ratio, (unsigned int)bits,
+                     actual, expected);
+    }
+    lame_close(gf);
+}
+#endif
 
 /**
  * @brief Checks that bits_in_range() truncates a count inside the range. It
@@ -98,6 +135,9 @@ main(void)
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_bits_in_range),
         cmocka_unit_test(test_on_pe_extreme_entropy),
+#ifdef USE_FAST_LOG
+        cmocka_unit_test(test_mask_add_indices),
+#endif
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

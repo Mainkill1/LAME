@@ -696,13 +696,15 @@ quant_compare(const int quant_comp,
 static inline void
 amp_band(FLOAT * xr, int width, FLOAT amp, FLOAT * xrpow_max)
 {
-    int     l;
-
-    for (l = 0; l < width; l++) {
+    /* xr is a working band. The granule peak lives in separate storage,
+     * so only the final maximum needs to be written back. */
+    FLOAT peak = *xrpow_max;
+    for (int l = 0; l < width; ++l) {
         xr[l] *= amp;
-        if (xr[l] > *xrpow_max)
-            *xrpow_max = xr[l];
+        if (xr[l] > peak)
+            peak = xr[l];
     }
+    *xrpow_max = peak;
 }
 
 /*************************************************************************

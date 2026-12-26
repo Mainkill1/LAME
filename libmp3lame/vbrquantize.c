@@ -34,6 +34,7 @@
 #include "vbrquantize.h"
 #include "quantize_pvt.h"
 #include "vector/lame_intrin.h"
+#include <float.h>
 
 
 
@@ -151,6 +152,22 @@ find_lowest_scalefac(const FLOAT xr34)
     uint8_t sf = 128, delsf = 64;
     uint8_t i;
     FLOAT const ixmax_val = IXMAX_VAL;
+#if FLT_RADIX == 2 && FLT_MANT_DIG == 24
+    /* Estimate log2(xr34) in sixteenths from the exponent and the top
+     * four fraction bits. IXMAX_VAL is just above 2^13, and ipow20
+     * decreases by 3/16 of an octave per step. Accept the estimate only
+     * when the same comparisons as the binary search bracket the answer. */
+    if (sizeof(xr34) == sizeof(uint32_t)) {
+        enum { EXP_BIAS = 127, IXMAX_EXP = 13, FRACTION_BITS = 23, KEPT_BITS = 4 };
+        uint32_t bits;
+        memcpy(&bits, &xr34, sizeof(bits));
+        int const bin = (int)(bits >> (FRACTION_BITS - KEPT_BITS)) - (EXP_BIAS + IXMAX_EXP) * 16;
+        int const lo = (GLOBAL_GAIN_UNITY * 3 + bin) / 3;
+        if (lo >= 1 && lo <= GLOBAL_GAIN_MAX - 2 && ipow20[lo] * xr34 > ixmax_val &&
+            ipow20[lo + 2] * xr34 <= ixmax_val)
+            return (uint8_t)(lo + 1 + (ipow20[lo + 1] * xr34 > ixmax_val));
+    }
+#endif
     for (i = 0; i < 8; ++i) {
         FLOAT const xfsf = ipow20[sf] * xr34;
         if (xfsf <= ixmax_val) {
@@ -222,22 +239,19 @@ k_34_4(DOUBLEX x[4], int l3[4])
  */
 #define CALC_SFB_NOISE_VECTOR_MIN      8
 
-/** @internal
- * This routine has an SSE2 version only.  On the tested CPUs, AVX2 and
- * AVX-512 versions are not faster.  The AVX-512 version costs about 5 % of a
- * `-V 2` encode on Ice Lake, and is at the noise floor on Zen 4.
- *
- * The reason is the reduction.  It is done four blocks at a time, so that the
- * output is the same on all CPUs.  A wider vector does not change this, so the
- * extra lanes only add cost.  The hardware gather of AVX2 is also not faster
- * than the manual gather of SSE2 on the tested cores.  The measurements are in
- * @ref vector_dispatch.
- *
- * A routine may exist at one tier only, and this is such a routine.
+/**
+ * @internal
+ * @brief Evaluate the squared noise of one band at a trial step.
+ * @param xr,xr34 Spectral coefficients and their magnitudes to the 3/4 power.
+ * @param bw Number of coefficients in the band.
+ * @param sf Trial step.
+ * @param sf_min First step that fits in the quantizer.
+ * @param impl Selected vector tier.
+ * @return Sum of squared errors.
  */
 static  FLOAT
 calc_sfb_noise_x34(const FLOAT * xr, const FLOAT * xr34, unsigned int bw, uint8_t sf,
-                   LAME_UNUSED vector_impl_t impl)
+                   LAME_UNUSED uint8_t sf_min, LAME_UNUSED vector_impl_t impl)
 {
     DOUBLEX x[4];
     int     l3[4];
@@ -252,6 +266,18 @@ calc_sfb_noise_x34(const FLOAT * xr, const FLOAT * xr34, unsigned int bw, uint8_
 #if !TAKEHIRO_IEEE754_HACK
 #if defined( HAVE_SSE2_INTRINSICS )
     if (impl >= VECTOR_IMPL_SSE2 && bw >= CALC_SFB_NOISE_VECTOR_MIN) {
+        /* At sf_min the scaled peak is at most IXMAX_VAL. Each additional
+         * step multiplies it by 2^(-3/16). After 43 steps it is below 31,
+         * after 55 below 7. Both indices still fit after adding adj43 < 1.
+         * Keep the full-table path for every other band. */
+#  if defined(LAME_SSE2_BASELINE_MATH) && defined(HAVE_AVX512_INTRINSICS)
+        if (impl >= VECTOR_IMPL_AVX512 && sf - sf_min >= 43)
+            return calc_sfb_noise_x34_avx512(xr, xr34, bw, sfpow, sfpow34, adj43, pow43);
+#  endif
+#  if defined(LAME_SSE2_BASELINE_MATH) && defined(HAVE_AVX2_INTRINSICS)
+        if (impl >= VECTOR_IMPL_AVX2 && sf - sf_min >= 55)
+            return calc_sfb_noise_x34_avx2(xr, xr34, bw, sfpow, sfpow34, adj43, pow43);
+#  endif
         return calc_sfb_noise_x34_sse2(xr, xr34, bw, sfpow, sfpow34, adj43, pow43);
     }
 #endif
@@ -309,11 +335,11 @@ typedef struct calc_noise_cache calc_noise_cache_t;
 
 static  uint8_t
 tri_calc_sfb_noise_x34(const FLOAT * xr, const FLOAT * xr34, FLOAT l3_xmin, unsigned int bw,
-                       uint8_t sf, calc_noise_cache_t * did_it, vector_impl_t impl)
+                       uint8_t sf, uint8_t sf_min, calc_noise_cache_t *did_it, vector_impl_t impl)
 {
     if (did_it[sf].valid == 0) {
         did_it[sf].valid = 1;
-        did_it[sf].value = calc_sfb_noise_x34(xr, xr34, bw, sf, impl);
+        did_it[sf].value = calc_sfb_noise_x34(xr, xr34, bw, sf, sf_min, impl);
     }
     if (l3_xmin < did_it[sf].value) {
         return 1;
@@ -322,7 +348,7 @@ tri_calc_sfb_noise_x34(const FLOAT * xr, const FLOAT * xr34, FLOAT l3_xmin, unsi
         uint8_t const sf_x = sf + 1;
         if (did_it[sf_x].valid == 0) {
             did_it[sf_x].valid = 1;
-            did_it[sf_x].value = calc_sfb_noise_x34(xr, xr34, bw, sf_x, impl);
+            did_it[sf_x].value = calc_sfb_noise_x34(xr, xr34, bw, sf_x, sf_min, impl);
         }
         if (l3_xmin < did_it[sf_x].value) {
             return 1;
@@ -332,7 +358,7 @@ tri_calc_sfb_noise_x34(const FLOAT * xr, const FLOAT * xr34, FLOAT l3_xmin, unsi
         uint8_t const sf_x = sf - 1;
         if (did_it[sf_x].valid == 0) {
             did_it[sf_x].valid = 1;
-            did_it[sf_x].value = calc_sfb_noise_x34(xr, xr34, bw, sf_x, impl);
+            did_it[sf_x].value = calc_sfb_noise_x34(xr, xr34, bw, sf_x, sf_min, impl);
         }
         if (l3_xmin < did_it[sf_x].value) {
             return 1;
@@ -426,7 +452,7 @@ find_scalefac_x34(const FLOAT * xr, const FLOAT * xr34, FLOAT l3_xmin, unsigned 
 #if !TAKEHIRO_IEEE754_HACK
             if (l3_xmin < band_noise_limit(bw, sf, sf_min))
 #endif
-                bad = tri_calc_sfb_noise_x34(xr, xr34, l3_xmin, bw, sf, did_it, impl);
+                bad = tri_calc_sfb_noise_x34(xr, xr34, l3_xmin, bw, sf, sf_min, did_it, impl);
             if (bad) {  /* distortion.  try a smaller scalefactor */
                 sf -= delsf;
             }

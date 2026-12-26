@@ -540,9 +540,7 @@ if WITH_AVX512
 test_quantize_lines_vector_LDADD += $(top_builddir)/libmp3lame/vector/liblamevectoravx512.la
 endif
 
-# The VBR scalefactor-band noise gets the same arrangement, minus the AVX-512
-# library: that routine was measured on hardware that has AVX-512, found to cost
-# time, and removed. See @ref vector_dispatch.
+# Compare both short-table VBR noise routines with the SSE2 reduction.
 test_calc_sfb_noise_vector_SOURCES = test_calc_sfb_noise_vector.c
 test_calc_sfb_noise_vector_CPPFLAGS = $(AM_CPPFLAGS) $(CMOCKA_CFLAGS) \
 	-I$(top_srcdir)/libmp3lame \

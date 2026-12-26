@@ -100,6 +100,7 @@ extern  "C" {
 
 /* log/log10 approximations */
 #ifdef USE_FAST_LOG
+enum { LOG2_SIZE_L2 = 9, LOG2_SIZE = 1 << LOG2_SIZE_L2 };
 #define         FAST_LOG10(x)       (fast_log2(x)*(LOG2/LOG10))
 #define         FAST_LOG10_X(x,y)   (fast_log2(x)*(LOG2/LOG10*(y)))
 #else
@@ -212,6 +213,10 @@ extern  "C" {
         FLOAT   attack_threshold[4];
         FLOAT   decay;
         int     force_short_block_calc;
+#ifdef USE_FAST_LOG
+        /* One byte per fast_log2 interpolation interval over [1,4). */
+        uint8_t mask_add[2 * LOG2_SIZE];
+#endif
     } PsyConst_t;
 
 
@@ -565,6 +570,14 @@ extern  "C" {
 #endif
     } vector_impl_t;
 
+    /* These optimizations preserve the rounding of the generic x86-64 build.
+     * A higher compilation target can fuse multiply-adds or regroup sums.
+     * Keep that target's original loops. Runtime vector selection still applies. */
+#if defined(HAVE_SSE2_INTRINSICS) && defined(__GNUC__) && defined(__x86_64__) &&                   \
+    defined(__SSE2_MATH__) && defined(__SSE_MATH__) && !defined(__AVX__)
+# define LAME_SSE2_BASELINE_MATH 1
+#endif
+
 
     struct lame_internal_flags {
 
@@ -645,6 +658,10 @@ extern  "C" {
 
         /* Base lengths of all Huffman codes for each pair of magnitudes. */
         uint8_t huff_lengths[16][16][16];
+#if defined(HAVE_AVX2_INTRINSICS)
+        /* Packed table 32 and 33 costs for two count1 quadruples. */
+        uint16_t count1_lengths[256];
+#endif
 
         /* functions to replace with CPU feature optimized versions in takehiro.c */
         int     (*choose_table) (const int *ix, const int *const end, int *const s);

@@ -39,6 +39,20 @@
 #include "lame_intrin.h"
 
 /**
+ * @internal
+ * @brief Combine four squared errors in the same order on every vector path.
+ * @param sq Squared errors for one block.
+ * @return (s0 + s2) + (s1 + s3) in the low lane. Keep the running sum in
+ *         that lane with _mm_add_ss to match the SSE2 loop.
+ */
+static inline SSE_FUNCTION __m128
+hsum_pinned_sse2(__m128 sq)
+{
+    __m128 const lo = _mm_add_ps(sq, _mm_movehl_ps(sq, sq));
+    return _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, _MM_SHUFFLE(1, 1, 1, 1)));
+}
+
+/**
  * \internal
  * \brief Quantizes one pair of values in scalar code: multiply, truncate,
  *        look up the rounding offset, add, truncate.

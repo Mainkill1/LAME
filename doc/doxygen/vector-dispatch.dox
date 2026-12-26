@@ -6,15 +6,14 @@
 LAME has hand-written SIMD versions of its most time-critical quantization
 loops. At run time, LAME selects them from the instruction sets that the CPU
 reports. This page describes the tiers, how a dispatch site selects a routine,
-and four decisions:
+and the reasons for the following choices.
 
 - There is no SSE4.1 or SSE4.2 tier.
-- @c calc_sfb_noise_x34() has an SSE2 version only.
-- The AVX-512 tier has the quantization loop, but not the table search.
-- The ARM tier has one routine. The x86 tiers have seven.
+- @c calc_sfb_noise_x34() uses small tables in AVX2 or AVX-512 registers when the indices fit.
+- AVX-512 handles quantization and some VBR bands. The Huffman search uses at most AVX2.
+- The ARM tier accelerates the escape-table count.
 
-Each decision is based on measurements. The page @ref vector_dispatch_record
-records them.
+The earlier experiments are in @ref vector_dispatch_record.
 
 @section vector_dispatch_ladder The tiers
 
@@ -115,30 +114,50 @@ not in general.
 The ARM routine uses 32-bit lanes and does not narrow the values, so this limit
 applies to the x86 tiers only.
 
-@section vector_dispatch_no_vbr_avx2 calc_sfb_noise_x34() has SSE2 only
+@section vector_dispatch_huffman Huffman region searches
 
-@c calc_sfb_noise_x34() estimates the quantization noise of a scalefactor band.
-Only the VBR code in @c vbrquantize.c calls it. This is the default VBR mode.
-AVX2 and AVX-512 versions were written and measured.
-Neither was faster, so neither is in the tree:
+On the AVX2 tier, @c ix_max_avx2() covers the end of a region with the last
+complete block of sixteen magnitudes. The forward scan can overlap this
+block because seeing a magnitude twice leaves the maximum unchanged.
+The two 32-bit accumulators narrow to 16 bits only for the final reduction.
 
-- Each block of four values needs two table lookups that depend on the data.
-  A wider vector does not make these lookups faster.
-- The sum of squares is computed in a fixed order, so that every CPU of an
-  architecture gives the same bits. A wider vector must keep this order, so it
-  speeds up only the cheap arithmetic around the lookups.
-- VBR encodes spend most of their time in the psychoacoustic model, not in
-  this routine.
+@c count1_avx2() first removes pairs of trailing zeros. It then reads
+groups of eight magnitudes from the end of the remaining region. If all
+eight are binary, they index the costs of two consecutive quadruples for
+both tables 32 and 33. The encoder builds the 256 entries from the original
+code lengths in @c huffman_init(). The scalar loop handles the last complete
+quadruple and the boundary with larger magnitudes. Unlike the maximum,
+the length calculation counts each value exactly once.
 
-The details and the numbers are in @ref vector_dispatch_record_vbr_avx2 and
-@ref vector_dispatch_record_experiment.
+@section vector_dispatch_no_vbr_avx2 VBR scalefactor-band noise
+
+@c calc_sfb_noise_x34() sums squared quantization errors. The general
+vector implementation uses SSE2. For a band of at least eight lines, the
+search also knows how much the quantizer scale has decreased since the
+first legal step. The scaled peak starts at or below @c IXMAX_VAL and
+each additional step multiplies it by 2<sup>&minus;3/16</sup>.
+
+- After 43 steps the peak is below 31. The AVX-512 implementation can keep
+  all 32 possible adjustments and reconstruction values in registers.
+- After 55 steps the peak is below 7. The AVX2 implementation needs eight
+  entries. The adjustment is less than one in both cases.
+
+The extra lanes hold table entries. All three routines reduce each group of
+four errors in the same order, then add it to the running sum. The earlier
+gather experiments in @ref vector_dispatch_record_vbr_avx2 and
+@ref vector_dispatch_record_experiment used different algorithms.
+
+The short tables and the grouped resampling loop target GCC and Clang
+builds using baseline x86-64 SSE arithmetic. A build targeting AVX throughout
+can contract or reassociate operations differently and keeps its original
+floating-point loops. The runtime selector still controls each optimization.
+@c --vector @c none also disables grouped resampling.
 
 @section vector_dispatch_avx512 The AVX-512 tier
 
-The AVX-512 tier has one routine: the quantization loop
-@c quantize_lines_xrpow(). Only @c count_bits() calls it, and only
-@c quantize.c calls @c count_bits(). So CBR, ABR and the old VBR mode
-(@c --vbr-old) use the AVX-512 tier. The default VBR mode does not use it.
+CBR, ABR and the old VBR mode (@c --vbr-old) reach the AVX-512 quantizer
+@c quantize_lines_xrpow() through @c count_bits(). The default VBR search
+uses the register lookups described in @ref vector_dispatch_no_vbr_avx2.
 
 When all the indices in a full block fit, the AVX2 and AVX-512 loops use a
 register permutation to look up the same @c adj43[] values. AVX2 can select
@@ -151,26 +170,18 @@ them. The dispatch tests only what the CPU can run. It never tests the vendor
 or the model, so the selected routine always follows from the instruction sets
 alone.
 
-The tier has no table search and no @c calc_sfb_noise_x34(). Both were written
-and measured, and then removed:
-
-- The AVX-512 @c calc_sfb_noise_x34() did not give the same result as the SSE2
-  version, and it was 6.6% slower at @c -V2 on Ice Lake.
-- The AVX-512 table search was faster on Intel at @c -b @c 320 and slower on
-  Zen 4. No setting enables it correctly for every CPU. VBR also uses the table
-  search, so enabling it for one mode only would need a mode test in the
-  dispatch.
+The AVX-512 table search measured faster on Intel at @c -b @c 320 and
+slower on Zen 4. The AVX-512 tier therefore shares the AVX2 Huffman search.
 
 The numbers are in @ref vector_dispatch_record_avx512 and
 @ref vector_dispatch_record_experiment.
 
 @section vector_dispatch_arm The ARM tier
 
-The x86 tiers have seven hand-written routines. The ARM tier has one:
-@c count_bit_esc_neon(), the counting loop for the escape tables. It gives
+The ARM tier uses @c count_bit_esc_neon() for the escape tables. It gives
 about 3.5% on a 320&nbsp;kbit/s encode and about 1% on VBR.
 
-Each of the seven x86 routines was checked for ARM:
+The original comparison covered seven x86 routines.
 
 - For three of them, clang already produces equivalent vector code from the
   plain C on AArch64, so no NEON version was written.
@@ -182,19 +193,16 @@ The details are in @ref vector_dispatch_record_arm.
 
 @section vector_dispatch_gaps Why each routine is missing
 
-The tiers miss routines for four different reasons:
+Three decisions account for the remaining gaps.
 
 - <b>SSE4.1 and SSE4.2:</b> no version was written, because the instructions
   give nothing over SSE2 for this data.
-- <b>AVX-512 @c calc_sfb_noise_x34():</b> written twice and measured. It lost
-  both times.
 - <b>AVX-512 table search:</b> written and measured. The result depends on the
   vendor, so no setting is correct for every CPU.
 - <b>Most ARM routines:</b> the compiler already produces vector code that is
   as fast or faster.
 
-Only the first reason is a lack of measurement. The other three are measured
-results. The code is gone, and @ref vector_dispatch_record keeps the results.
+The supporting measurements are in @ref vector_dispatch_record.
 */
 
 /**
@@ -456,8 +464,8 @@ correctly.
 
 @section vector_dispatch_record_arm The ARM routines
 
-Each of the seven x86 routines was checked: does a hand-written NEON version
-beat the code that the compiler already produces on AArch64?
+The original comparison checked seven x86 routines for opportunities to
+improve on the code generated by the compiler for AArch64.
 
 - Three routines needed no NEON version. clang produces equivalent vector code
   from the plain C. This includes a 32-bit signed maximum. AArch64 has this
