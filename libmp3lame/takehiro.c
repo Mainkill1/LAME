@@ -356,10 +356,11 @@ quantize_lines_xrpow_v(unsigned int l, FLOAT istep, const FLOAT * xr, int *ix,
  *********************************************************************/
 
 static void
-quantize_xrpow(const FLOAT * xp, int *pi, FLOAT istep, gr_info const *const cod_info,
-               calc_noise_data const *prev_noise, vector_impl_t impl)
+quantize_xrpow(lame_internal_flags const *gfc, const FLOAT *xp, int *pi, FLOAT istep,
+               gr_info const *const cod_info, calc_noise_data const *prev_noise)
 {
     /* quantize on xr^(3/4) instead of xr */
+    vector_impl_t const impl = vector_implementation(gfc);
     int     sfb;
     int     sfbmax;
     int     j = 0;
@@ -386,7 +387,30 @@ quantize_xrpow(const FLOAT * xp, int *pi, FLOAT istep, gr_info const *const cod_
     else
         sfbmax = SBMAX_l - 1;
 
-    for (sfb = 0; sfb <= sfbmax; sfb++) {
+    /* Without reusable data only the count1 bands of a normal block can
+       take the 0/1 shortcut. Everything before them forms a single run
+       of the ordinary quantizer, regardless of the individual steps. */
+    sfb = 0;
+    if (!prev_data_use) {
+        int const last = cod_info->granule.max_nonzero_coeff;
+        if (prev_noise && prev_noise->sfb_count1 > 0 && cod_info->granule.block_type == NORM_TYPE) {
+            sfb = prev_noise->sfb_count1;
+            assert(sfb <= SBMAX_l);
+            j = gfc->scalefac_band.l[sfb];
+        } else {
+            j = last + 1;
+        }
+        if (j > last) {
+            memset(pi + last, 0, (SAMPLES_PER_GRANULE - last) * sizeof(*pi));
+            quantize_lines_xrpow_v(last + 1, istep, xp, pi, impl);
+            return;
+        }
+        accumulate = j;
+        xp += j;
+        iData += j;
+    }
+
+    for (; sfb <= sfbmax; sfb++) {
         int     step = -1;
 
         if (prev_data_use || cod_info->granule.block_type == NORM_TYPE) {
@@ -745,6 +769,28 @@ static const count_fnc count_fncs[] =
 , &count_bit_noESC_from3
 };
 
+/**
+ * @internal
+ * @brief Find the first table in each escape family with enough extension bits.
+ * @param peak Largest magnitude, between 16 and IXMAX_VAL.
+ * @param first,second The table indices in the two families.
+ */
+static inline void
+escape_tables(unsigned int peak, int *first, int *second)
+{
+    unsigned int const extra = peak - 15u;
+    int a, b;
+    for (b = 24; b < 32; ++b)
+        if (ht[b].linmax >= extra)
+            break;
+    for (a = b - 8; a < 24; ++a)
+        if (ht[a].linmax >= extra)
+            break;
+    *first = a;
+    *second = b;
+}
+
+
 static int
 choose_table_x(const int *ix, const int *const end, int *const _s, vector_impl_t impl)
 {
@@ -761,18 +807,7 @@ choose_table_x(const int *ix, const int *const end, int *const _s, vector_impl_t
         *s = LARGE_BITS;
         return -1;
     }
-    max -= 15u;
-    for (choice2 = 24; choice2 < 32; choice2++) {
-        if (ht[choice2].linmax >= max) {
-            break;
-        }
-    }
-
-    for (choice = choice2 - 8; choice < 24; choice++) {
-        if (ht[choice].linmax >= max) {
-            break;
-        }
-    }
+    escape_tables(max, &choice, &choice2);
     return count_bit_ESC(ix, end, choice, choice2, s, impl);
 }
 
@@ -940,8 +975,7 @@ count_bits(lame_internal_flags const *const gfc,
     if (gi->quant.xrpow_max > w)
         return LARGE_BITS;
 
-    quantize_xrpow(xr, ix, IPOW20(gi->quant.global_gain), gi, prev_noise,
-                   vector_implementation(gfc));
+    quantize_xrpow(gfc, xr, ix, IPOW20(gi->quant.global_gain), gi, prev_noise);
 
     if (gfc->sv_qnt.substep_shaping & SUBSTEP_HALF_STEP) {
         int     sfb, j = 0;
@@ -976,34 +1010,128 @@ count_bits(lame_internal_flags const *const gfc,
  */
 #define REGION_COUNT_SUMS (REGION0_COUNT_LIMIT - 1 + REGION1_COUNT_LIMIT - 1 + 1)
 
-inline static void
-recalc_divide_init(const lame_internal_flags * const gfc,
-                   gr_info const *cod_info,
-                   int const *const ix, int r01_bits[], int r01_div[], int r0_tbl[], int r1_tbl[])
+/* The bit costs at a scalefactor band boundary. A region contains at
+ * most 288 pairs, and each base length is at most 21 bits. Every sum
+ * fits in 16 bits. The escape extensions are accounted for separately. */
+typedef struct {
+    uint16_t bits[16];
+    int escapes;
+    int peak;
+} HuffmanCost;
+
+/* Tables 0 and 4 have no lengths. Use their slots for the two escape
+ * codebooks, whose individual tables differ only in extension width. */
+enum { ESC16 = 0, ESC24 = 4 };
+
+/**
+ * @internal
+ * @brief Arrange all 16 base code lengths of a pair together.
+ * @param gfc The encoder that owns the lookup table.
+ */
+static void
+init_huffman_costs(lame_internal_flags *gfc)
 {
-    int     r0, r1, bigv, r0t, r1t, bits;
-
-    bigv = cod_info->huffman.big_values;
-
-    for (r0 = 0; r0 < REGION_COUNT_SUMS; r0++) {
-        r01_bits[r0] = LARGE_BITS;
+    for (int slot = 0; slot < 16; ++slot) {
+        int const table = slot == ESC16 ? 16 : slot == ESC24 ? 24 : slot;
+        /* Table 14 contributes search lengths but has no codewords. */
+        int const width = table >= 13 ? 16 : (int)ht[table].xlen;
+        for (int x = 0; x < width; ++x)
+            for (int y = 0; y < width; ++y)
+                gfc->huff_lengths[x][y][slot] = ht[table].hlen[x * width + y];
     }
+}
 
-    for (r0 = 0; r0 < REGION0_COUNT_LIMIT; r0++) {
-        int const a1 = gfc->scalefac_band.l[r0 + 1];
-        int     r0bits;
-        if (a1 >= bigv)
-            break;
-        r0bits = 0;
-        r0t = gfc->choose_table(ix, ix + a1, &r0bits);
+/**
+ * @internal
+ * @brief Extend the cumulative bit counts by one band or part of a band.
+ * @param gfc The encoder.
+ * @param prev The previous boundary. The next entry receives the result.
+ * @param ix,end Pairs of magnitudes in the band, excluding end.
+ */
+static inline void
+add_band_cost(lame_internal_flags const *gfc, HuffmanCost *prev, int const *ix, int const *end)
+{
+    HuffmanCost next = *prev;
+    next.peak = 0;
+    for (; ix < end; ix += 2) {
+        int const x = Min(ix[0], 15);
+        int const y = Min(ix[1], 15);
+        uint8_t const *const lengths = gfc->huff_lengths[x][y];
+        next.peak = Max(next.peak, Max(ix[0], ix[1]));
+        next.escapes += (x == 15) + (y == 15);
+        for (int t = 0; t < 16; ++t)
+            next.bits[t] += lengths[t];
+    }
+    prev[1] = next;
+}
 
-        for (r1 = 0; r1 < REGION1_COUNT_LIMIT; r1++) {
-            int const a2 = gfc->scalefac_band.l[r0 + r1 + 2];
-            if (a2 >= bigv)
-                break;
+/**
+ * @internal
+ * @brief Select the cheapest table from the difference of two boundary counts.
+ * @param start,end Boundaries of the region.
+ * @param peak Largest magnitude in this region.
+ * @param bits Receives the additional cost of the selected table.
+ * @return The first table with the smallest cost, as in choose_table_x().
+ */
+static inline int
+choose_region_table(HuffmanCost const *start, HuffmanCost const *end, int peak, int *bits)
+{
+    if (peak == 0)
+        return 0;
+    if (peak <= 15) {
+        int const first = huf_tbl_noESC[peak - 1];
+        int const last = first + (peak > 1) + (peak > 3);
+        int best = first;
+        int cost = end->bits[first] - start->bits[first];
+        for (int t = first + 1; t <= last; ++t) {
+            int const other = end->bits[t] - start->bits[t];
+            if (other < cost) {
+                cost = other;
+                best = t;
+            }
+        }
+        *bits += cost;
+        return best;
+    }
+    if (peak > IXMAX_VAL) {
+        *bits = LARGE_BITS;
+        return -1;
+    }
+    int a, b;
+    int const count = end->escapes - start->escapes;
+    escape_tables((unsigned int)peak, &a, &b);
+    int const cost_a = end->bits[ESC16] - start->bits[ESC16] + count * (int)ht[a].xlen;
+    int const cost_b = end->bits[ESC24] - start->bits[ESC24] + count * (int)ht[b].xlen;
+    *bits += Min(cost_a, cost_b);
+    return cost_a <= cost_b ? a : b;
+}
 
-            bits = r0bits;
-            r1t = gfc->choose_table(ix + a1, ix + a2, &bits);
+/**
+ * @internal
+ * @brief Evaluate the first two regions, growing one band at a time.
+ * @param cost Cumulative counts at all complete band boundaries.
+ * @param bands Number of complete bands strictly before big_values.
+ * @param r01_bits Best cost up to each possible split.
+ * @param r01_div Winning region0_count for each split.
+ * @param r0_tbl,r1_tbl Winning tables for that split.
+ */
+inline static void
+recalc_divide_init(HuffmanCost const *cost, int bands, int r01_bits[], int r01_div[], int r0_tbl[],
+                   int r1_tbl[])
+{
+    int peak0 = 0;
+    for (int r0 = 0; r0 < REGION_COUNT_SUMS; r0++)
+        r01_bits[r0] = LARGE_BITS;
+
+    for (int r0 = 0; r0 < REGION0_COUNT_LIMIT && r0 + 2 <= bands; r0++) {
+        int peak1 = 0, r0bits = 0;
+        peak0 = Max(peak0, cost[r0 + 1].peak);
+        int const r0t = choose_region_table(cost, cost + r0 + 1, peak0, &r0bits);
+        for (int r1 = 0; r1 < REGION1_COUNT_LIMIT && r0 + r1 + 2 <= bands; r1++) {
+            int const at = r0 + r1 + 2;
+            int bits = r0bits;
+            peak1 = Max(peak1, cost[at].peak);
+            int const r1t = choose_region_table(cost + r0 + 1, cost + at, peak1, &bits);
             if (r01_bits[r0 + r1] > bits) {
                 r01_bits[r0 + r1] = bits;
                 r01_div[r0 + r1] = r0;
@@ -1014,27 +1142,46 @@ recalc_divide_init(const lame_internal_flags * const gfc,
     }
 }
 
+/**
+ * @internal
+ * @brief Price the last region, including a possible partial final band.
+ * @param gfc The encoder.
+ * @param huffman2 The proposed count1 boundary and costs.
+ * @param gi Granule to update when the proposal saves bits.
+ * @param ix The quantized magnitudes.
+ * @param cost Cumulative costs with one spare entry for the final band.
+ * @param bands Complete bands common to both possible count1 boundaries.
+ * @param r01_bits Best combined cost of the preceding two regions.
+ * @param r01_div Their winning split.
+ * @param r0_tbl,r1_tbl Their winning table indices.
+ */
 inline static void
-recalc_divide_sub(const lame_internal_flags * const gfc,
-                  const gr_huffman * huffman2,
-                  gr_info * const gi,
-                  const int *const ix,
-                  const int r01_bits[], const int r01_div[], const int r0_tbl[], const int r1_tbl[])
+recalc_divide_sub(const lame_internal_flags *gfc, const gr_huffman *huffman2, gr_info *gi,
+                  const int *ix, HuffmanCost *cost, int bands, const int r01_bits[],
+                  const int r01_div[], const int r0_tbl[], const int r1_tbl[])
 {
-    int     bits, r2, a2, bigv, r2t;
+    int const bigv = huffman2->big_values;
+    int const last = gfc->scalefac_band.l[bands];
+    int peaks[SBMAX_l];
+    int peak = 0;
 
-    bigv = huffman2->big_values;
-
-    for (r2 = 2; r2 < SBMAX_l + 1; r2++) {
-        a2 = gfc->scalefac_band.l[r2];
-        if (a2 >= bigv)
-            break;
-
-        bits = r01_bits[r2 - 2] + huffman2->count1bits;
+    /* Moving the count1 boundary back by two coefficients can shorten
+     * the final band or remove it. Every earlier boundary stays valid. */
+    assert(last <= bigv);
+    if (last < bigv) {
+        add_band_cost(gfc, cost + bands, ix + last, ix + bigv);
+        ++bands;
+    }
+    for (int b = bands; b > 0; --b) {
+        peak = Max(peak, cost[b].peak);
+        peaks[b - 1] = peak;
+    }
+    for (int r2 = 2; r2 < bands; r2++) {
+        int bits = r01_bits[r2 - 2] + huffman2->count1bits;
         if (gi->huffman.part2_3_length <= bits)
             break;
 
-        r2t = gfc->choose_table(ix + a2, ix + bigv, &bits);
+        int const r2t = choose_region_table(cost + r2, cost + bands, peaks[r2], &bits);
         if (gi->huffman.part2_3_length <= bits)
             continue;
 
@@ -1049,8 +1196,6 @@ recalc_divide_sub(const lame_internal_flags * const gfc,
 }
 
 
-
-
 void
 best_huffman_divide(const lame_internal_flags * const gfc, gr_info * const gi)
 {
@@ -1059,6 +1204,8 @@ best_huffman_divide(const lame_internal_flags * const gfc, gr_info * const gi)
     gr_huffman huffman2;
     int const *const ix = gi->quant.l3_enc;
 
+    HuffmanCost cost[SBMAX_l + 1];
+    int bands = 0;
     int     r01_bits[REGION_COUNT_SUMS];
     int     r01_div[REGION_COUNT_SUMS];
     int     r0_tbl[REGION_COUNT_SUMS];
@@ -1072,8 +1219,14 @@ best_huffman_divide(const lame_internal_flags * const gfc, gr_info * const gi)
 
     huffman2 = gi->huffman;
     if (gi->granule.block_type == NORM_TYPE) {
-        recalc_divide_init(gfc, gi, ix, r01_bits, r01_div, r0_tbl, r1_tbl);
-        recalc_divide_sub(gfc, &huffman2, gi, ix, r01_bits, r01_div, r0_tbl, r1_tbl);
+        int const *const boundary = gfc->scalefac_band.l;
+        memset(cost, 0, sizeof cost[0]);
+        while (boundary[bands + 1] < huffman2.big_values) {
+            add_band_cost(gfc, cost + bands, ix + boundary[bands], ix + boundary[bands + 1]);
+            ++bands;
+        }
+        recalc_divide_init(cost, bands, r01_bits, r01_div, r0_tbl, r1_tbl);
+        recalc_divide_sub(gfc, &huffman2, gi, ix, cost, bands, r01_bits, r01_div, r0_tbl, r1_tbl);
     }
 
     i = huffman2.big_values;
@@ -1107,7 +1260,7 @@ best_huffman_divide(const lame_internal_flags * const gfc, gr_info * const gi)
     huffman2.count1bits = a1;
 
     if (gi->granule.block_type == NORM_TYPE)
-        recalc_divide_sub(gfc, &huffman2, gi, ix, r01_bits, r01_div, r0_tbl, r1_tbl);
+        recalc_divide_sub(gfc, &huffman2, gi, ix, cost, bands, r01_bits, r01_div, r0_tbl, r1_tbl);
     else {
         /* Count the number of bits necessary to code the bigvalues region. */
         huffman2.part2_3_length = a1;
@@ -1501,6 +1654,8 @@ void
 huffman_init(lame_internal_flags * const gfc)
 {
     int     i;
+
+    init_huffman_costs(gfc);
 
     /* Ascending, so the widest implementation the machine offers is the one
        left standing, and a tier that has no routines of its own still gets

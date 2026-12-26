@@ -275,6 +275,42 @@ test_index_boundaries(LAME_UNUSED void **state)
         check_one(64, 0.25f, xr, adj_t, TIER_AVX512);
 }
 
+/**
+ * @brief Checks the register lookup and the first index that needs a gather.
+ *
+ * Put each product just above a rounding boundary. If an index
+ * wraps to the start of a register, the wrong adjustment changes the result.
+ * A single large index in any lane must select the full table for the block.
+ *
+ * @param state cmocka fixture state (unused).
+ */
+static void
+test_small_indices(LAME_UNUSED void **state)
+{
+    FLOAT xr[34];
+    int tier;
+    if (!have_avx2() && !have_avx512())
+        skip();
+    for (tier = TIER_AVX2; tier <= TIER_AVX512; ++tier) {
+        int const width = tier == TIER_AVX2 ? 8 : 16;
+        int const limit = tier == TIER_AVX2 ? 8 : 32;
+        int i;
+        if (tier == TIER_AVX2 ? !have_avx2() : !have_avx512())
+            continue;
+        for (i = 0; i < 34; ++i) {
+            int const r = i % limit;
+            xr[i] = (FLOAT)r + (1.001f - adj_t[r]);
+        }
+        check_one(34, 1.0f, xr, adj_t, tier);
+        for (i = 0; i < width; ++i) {
+            FLOAT const saved = xr[i];
+            xr[i] = (FLOAT)limit + (1.001f - adj_t[limit]);
+            check_one(34, 1.0f, xr, adj_t, tier);
+            xr[i] = saved;
+        }
+    }
+}
+
 /** @brief Checks input that is all zero. A silent passage produces this case. */
 static void
 test_all_zero(LAME_UNUSED void **state)
@@ -492,6 +528,7 @@ main(void)
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_lengths),
         cmocka_unit_test(test_index_boundaries),
+        cmocka_unit_test(test_small_indices),
         cmocka_unit_test(test_all_zero),
         cmocka_unit_test(test_tiers_agree),
         cmocka_unit_test(test_odd_length_drops_last),

@@ -59,7 +59,7 @@ fi
 size=$(wc -c < "$WORK/clean.mp3" | tr -d ' ')
 third=$((size / 3))
 test "$third" -gt 0 || die "test input is too small to corrupt ($size bytes)"
-cp "$WORK/clean.mp3" "$WORK/corrupt.mp3" || die "cannot copy the test input"
+cat "$WORK/clean.mp3" >"$WORK/corrupt.mp3" || die "cannot copy the test input"
 dd if=/dev/zero of="$WORK/corrupt.mp3" bs=1 seek="$third" count="$third" \
    conv=notrunc >/dev/null 2>&1 || die "cannot corrupt the test input"
 

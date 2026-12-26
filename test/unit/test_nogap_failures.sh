@@ -59,7 +59,7 @@ nogap() {
 
 # ------------------------------------------------------------------ control
 for n in a b c; do
-    cp "$WAV" "$WORK/$n.wav" || die "cannot copy $WAV"
+    cat "$WAV" >"$WORK/$n.wav" || die "cannot copy $WAV"
 done
 nogap "$WORK/ok" "$WORK/a.wav" "$WORK/b.wav" "$WORK/c.wav"
 if test "$status" -eq 0 && test -s "$WORK/ok/c.mp3" \
@@ -78,7 +78,7 @@ if "$LAME" --quiet --decode "$MP3" "$WORK/probe.wav" 2>/dev/null; then
     for n in a c; do
         cp "$MP3" "$WORK/$n.mp3" || die "cannot copy $MP3"
     done
-    cp "$MP3" "$WORK/b.mp3" || die "cannot copy $MP3"
+    cat "$MP3" >"$WORK/b.mp3" || die "cannot copy $MP3"
     size=$(wc -c < "$WORK/b.mp3" | tr -d ' ')
     third=$((size / 3))
     dd if=/dev/zero of="$WORK/b.mp3" bs=1 seek="$third" count="$third" \

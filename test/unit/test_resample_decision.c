@@ -165,17 +165,91 @@ test_equal_rates_encode(LAME_UNUSED void **state)
 }
 
 /**
+ * @brief Check that neither stereo channel takes its history from the other.
+ *
+ * Compare the resampled PCM, before quantization, with two independent mono
+ * streams. The short blocks span both sides of a filter window.
+ *
+ * @param in_rate input frequency in Hz.
+ * @param out_rate output frequency in Hz.
+ */
+static void
+check_channel_history(int in_rate, int out_rate)
+{
+    static const int blocks[] = { 1, 17, 15, 2, 33, 31, 32, 64, 7 };
+    lame_t session[3];
+    sample_t left[64], right[64];
+    size_t i, b;
+    int ch, distinct = 0;
+
+    for (i = 0; i < dimension_of(session); ++i) {
+        session[i] = lame_init();
+        assert_non_null(session[i]);
+        assert_int_equal(lame_set_num_channels(session[i], i == 0 ? 2 : 1), 0);
+        assert_int_equal(lame_set_in_samplerate(session[i], in_rate), 0);
+        assert_int_equal(lame_set_out_samplerate(session[i], out_rate), 0);
+        assert_int_equal(lame_init_params(session[i]), 0);
+    }
+
+    for (b = 0; b < dimension_of(blocks); ++b) {
+        int used, count;
+        sample_t const *input[] = { left, right };
+        lame_internal_flags *const stereo = session[0]->internal_flags;
+        sample_t *output[] = { stereo->sv_enc.mfbuf[0], stereo->sv_enc.mfbuf[1] };
+
+        for (i = 0; i < (size_t)blocks[b]; ++i) {
+            left[i] = (sample_t)(b * 113 + i * 3);
+            right[i] = -(sample_t)(b * 19 + i * 127);
+        }
+        assert_int_equal(fill_buffer(stereo, output, input, blocks[b], &used, &count), 0);
+        assert_int_equal(used, blocks[b]);
+        for (ch = 0; ch < 2; ++ch) {
+            lame_internal_flags *const mono = session[ch + 1]->internal_flags;
+            sample_t const *one[] = { input[ch], NULL };
+            sample_t *ref[] = { mono->sv_enc.mfbuf[0], NULL };
+            int consumed, produced;
+
+            assert_int_equal(fill_buffer(mono, ref, one, blocks[b], &consumed, &produced), 0);
+            assert_int_equal(used, consumed);
+            assert_int_equal(count, produced);
+            if (count > 0)
+                assert_memory_equal(output[ch] + stereo->sv_enc.mf_size,
+                                    ref[0] + mono->sv_enc.mf_size, count * sizeof(sample_t));
+        }
+        if (count > 0 && memcmp(output[0] + stereo->sv_enc.mf_size,
+                                output[1] + stereo->sv_enc.mf_size, count * sizeof(sample_t)))
+            distinct = 1;
+    }
+    assert_true(distinct);
+    for (i = 0; i < dimension_of(session); ++i)
+        lame_close(session[i]);
+}
+
+/**
+ * @brief Exercise integer and fractional rate ratios in both directions.
+ * @param state unused CMocka fixture.
+ */
+static void
+test_channel_history(LAME_UNUSED void **state)
+{
+    check_channel_history(48000, 44100);
+    check_channel_history(44100, 48000);
+    check_channel_history(48000, 24000);
+    check_channel_history(22050, 44100);
+    check_channel_history(44101, 44100);
+}
+
+/**
  * @brief Runs the resampling-decision tests.
  * @return the number of failed tests.
  */
 int
 main(void)
 {
-    const struct CMUnitTest tests[] = {
-        cmocka_unit_test(test_decision_is_exact),
-        cmocka_unit_test(test_near_equal_rates_encode),
-        cmocka_unit_test(test_equal_rates_encode)
-    };
+    const struct CMUnitTest tests[] = { cmocka_unit_test(test_decision_is_exact),
+                                        cmocka_unit_test(test_near_equal_rates_encode),
+                                        cmocka_unit_test(test_equal_rates_encode),
+                                        cmocka_unit_test(test_channel_history) };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

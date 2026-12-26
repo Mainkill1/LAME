@@ -27,9 +27,8 @@
  */
 
 /*
- *  Sixteen values per pass, and the gather stays as wide as the arithmetic:
- *  the table is thirty-two-bit floats and the indices are thirty-two-bit, so
- *  every lane of it is used.
+ *  A permutation of two registers selects from the first 32 adjustments.
+ *  If any lane needs a later entry, the gather reads the full table.
  *
  *  What this tier adds over the narrower ones is not only the width - it is
  *  that the leftovers need no separate code.  The mask registers make a short
@@ -78,7 +77,10 @@ quantize_lines_xrpow_avx512(unsigned int l, FLOAT istep, const FLOAT * xr, int *
     for (; i + 16 <= n; i += 16) {
         __m512 const x = _mm512_mul_ps(_mm512_loadu_ps(xr + i), vistep);
         __m512i const r = _mm512_cvttps_epi32(x);
-        __m512 const a = _mm512_i32gather_ps(r, adj, 4);
+        __m512 const a =
+            _mm512_cmplt_epu32_mask(r, _mm512_set1_epi32(32)) == 0xffffu
+                ? _mm512_permutex2var_ps(_mm512_loadu_ps(adj), r, _mm512_loadu_ps(adj + 16))
+                : _mm512_i32gather_ps(r, adj, 4);
 
         _mm512_storeu_si512((void *) (ix + i),
                             _mm512_cvttps_epi32(_mm512_add_ps(x, a)));

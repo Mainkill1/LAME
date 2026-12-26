@@ -319,26 +319,13 @@ vbrpsy_mask_add(FLOAT m1, FLOAT m2, int b, int delta)
         1
     };
 
-    FLOAT   ratio;
+    FLOAT const high = Max(m1, m2);
+    FLOAT const low = Min(m1, m2);
+    FLOAT ratio;
 
-    if (m1 < 0) {
-        m1 = 0;
-    }
-    if (m2 < 0) {
-        m2 = 0;
-    }
-    if (m1 <= 0) {
-        return m2;
-    }
-    if (m2 <= 0) {
-        return m1;
-    }
-    if (m2 > m1) {
-        ratio = m2 / m1;
-    }
-    else {
-        ratio = m1 / m2;
-    }
+    if (low <= 0)
+        return Max(high, 0.0f);
+    ratio = high / low;
     if (abs(b) <= delta) {       /* approximately, 1 bark = 3 partitions */
         /* originally 'if(i > 8)' */
         if (ratio >= ma_max_i1) {
@@ -349,13 +336,7 @@ vbrpsy_mask_add(FLOAT m1, FLOAT m2, int b, int delta)
             return (m1 + m2) * table2[i];
         }
     }
-    if (ratio < ma_max_i2) {
-        return m1 + m2;
-    }
-    if (m1 < m2) {
-        m1 = m2;
-    }
-    return m1;
+    return ratio < ma_max_i2 ? m1 + m2 : high;
 }
 
 

@@ -26,10 +26,9 @@
  */
 
 /*
- *  Unlike the Huffman table lookups, this one has a gather worth having: the
- *  table is thirty-two-bit floats and the indices are thirty-two-bit, so no
- *  lane is wasted, and the instruction replaces four round trips through
- *  general registers and the shuffles that reassembled them.
+ *  Many blocks use only the first eight adjustments. When all eight
+ *  indices fit in three bits a single permutation selects those entries.
+ *  Otherwise the gather reads the same table with full-width indices.
  *
  *  Every value is computed exactly as the scalar loop computes it - a gather
  *  is a load, and the arithmetic around it is elementwise - so this tier and
@@ -70,7 +69,10 @@ quantize_lines_xrpow_avx2(unsigned int l, FLOAT istep, const FLOAT * xr, int *ix
 
     while (l >= 2) {
         __m256 const x = _mm256_mul_ps(_mm256_loadu_ps(xr), vistep);
-        __m256 const a = _mm256_i32gather_ps(adj, _mm256_cvttps_epi32(x), 4);
+        __m256i const r = _mm256_cvttps_epi32(x);
+        __m256 const a = _mm256_testz_si256(r, _mm256_set1_epi32(~7))
+                             ? _mm256_permutevar8x32_ps(_mm256_loadu_ps(adj), r)
+                             : _mm256_i32gather_ps(adj, r, 4);
 
         _mm256_storeu_si256((__m256i *) ix, _mm256_cvttps_epi32(_mm256_add_ps(x, a)));
         xr += 8;

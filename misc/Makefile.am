@@ -14,6 +14,7 @@ CLEANFILES = $(EXTRA_PROGRAMS)
 
 EXTRA_SCRIPTS = \
 	auenc \
+	lame_batch.py \
 	lameid3.pl \
 	mugeco.sh \
 	mlame \
@@ -24,7 +25,8 @@ EXTRA_DIST = \
 	Lame.vbs \
 	lameGUI.html \
 	lame4dos.bat \
-	mlame_corr.c
+	mlame_corr.c \
+	test_lame_batch.py
 
 abx_SOURCES = abx.c
 

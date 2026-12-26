@@ -472,9 +472,82 @@ encodeSideInfo2(lame_internal_flags * gfc, int bitsPerFrame)
 }
 
 
+/* The longest pair, including signs and escape bits, takes 36 bits.
+ * With fewer than 24 bits left over, the next pair always fits. */
+enum { HUFFMAN_WORD_BITS = 24, HUFFMAN_PAIR_BITS = 36 };
+typedef struct {
+    uint64_t bits;
+    int count;
+} HuffmanBuffer;
+
+/**
+ * @internal
+ * @brief Write three bytes, keeping the current bit offset.
+ * @param gfc The encoder.
+ * @param word The next 24 payload bits, most significant bit first.
+ */
+inline static void
+put_huffman_word(lame_internal_flags *gfc, unsigned int word)
+{
+    EncStateVar_t const *const esv = &gfc->sv_enc;
+    Bit_stream_struc *const bs = &gfc->bs;
+    int const index = bs->buf_byte_idx;
+
+    /* Even several headers can be due within these three bytes. */
+    if (esv->header[esv->w_ptr].write_timing < bs->totbit + HUFFMAN_WORD_BITS) {
+        putbits2(gfc, (int)word, HUFFMAN_WORD_BITS);
+        return;
+    }
+
+    assert(index + 3 < BUFFER_SIZE);
+    word <<= bs->buf_bit_idx;
+    if (bs->buf_bit_idx != 0)
+        bs->buf[index] |= (unsigned char)(word >> 24);
+    bs->buf[index + 1] = (unsigned char)(word >> 16);
+    bs->buf[index + 2] = (unsigned char)(word >> 8);
+    bs->buf[index + 3] = (unsigned char)word;
+    bs->buf_byte_idx += 3;
+    bs->totbit += HUFFMAN_WORD_BITS;
+}
+
+/**
+ * @internal
+ * @brief Append one pair or quadruple and send all complete words.
+ * @param gfc The encoder.
+ * @param buffer The bits pending in this region, right aligned.
+ * @param code Huffman code including any escape and sign bits.
+ * @param length Number of bits in the code.
+ */
+inline static void
+add_huffman_bits(lame_internal_flags *gfc, HuffmanBuffer *buffer, uint64_t code, int length)
+{
+    assert(0 <= length && length <= HUFFMAN_PAIR_BITS);
+    buffer->bits = (buffer->bits << length) | code;
+    buffer->count += length;
+    while (buffer->count >= HUFFMAN_WORD_BITS) {
+        buffer->count -= HUFFMAN_WORD_BITS;
+        put_huffman_word(gfc, (unsigned int)(buffer->bits >> buffer->count) & 0xffffffu);
+    }
+}
+
+/**
+ * @internal
+ * @brief Finish a region without padding its last word.
+ * @param gfc The encoder.
+ * @param buffer The bits left at the end of this region.
+ */
+inline static void
+flush_huffman_bits(lame_internal_flags *gfc, HuffmanBuffer const *buffer)
+{
+    if (buffer->count)
+        putbits2(gfc, (int)(buffer->bits & ((1u << buffer->count) - 1)), buffer->count);
+}
+
+
 inline static int
 huffman_coder_count1(lame_internal_flags * gfc, gr_info const *gi)
 {
+    HuffmanBuffer buffer = { 0, 0 };
     /* Write count1 area */
     struct huffcodetab const *const h = &ht[gi->huffman.count1table_select + 32];
     int     i, bits = 0;
@@ -484,49 +557,21 @@ huffman_coder_count1(lame_internal_flags * gfc, gr_info const *gi)
     assert(gi->huffman.count1table_select < 2);
 
     for (i = (gi->huffman.count1 - gi->huffman.big_values) / 4; i > 0; --i) {
-        int     huffbits = 0;
-        int     p = 0, v;
+        int const p = 8 * ix[0] + 4 * ix[1] + 2 * ix[2] + ix[3];
+        unsigned int huffbits;
 
-        v = ix[0];
-        if (v) {
-            p += 8;
-            if (xr[0] < 0.0f)
-                huffbits++;
-            assert(v <= 1);
-        }
-
-        v = ix[1];
-        if (v) {
-            p += 4;
-            huffbits *= 2;
-            if (xr[1] < 0.0f)
-                huffbits++;
-            assert(v <= 1);
-        }
-
-        v = ix[2];
-        if (v) {
-            p += 2;
-            huffbits *= 2;
-            if (xr[2] < 0.0f)
-                huffbits++;
-            assert(v <= 1);
-        }
-
-        v = ix[3];
-        if (v) {
-            p++;
-            huffbits *= 2;
-            if (xr[3] < 0.0f)
-                huffbits++;
-            assert(v <= 1);
-        }
+        assert((unsigned int)(ix[0] | ix[1] | ix[2] | ix[3]) <= 1u);
+        huffbits = ix[0] & (xr[0] < 0.0f);
+        huffbits = (huffbits << ix[1]) | (ix[1] & (xr[1] < 0.0f));
+        huffbits = (huffbits << ix[2]) | (ix[2] & (xr[2] < 0.0f));
+        huffbits = (huffbits << ix[3]) | (ix[3] & (xr[3] < 0.0f));
 
         ix += 4;
         xr += 4;
-        putbits2(gfc, huffbits + h->table[p], h->hlen[p]);
+        add_huffman_bits(gfc, &buffer, huffbits + h->table[p], h->hlen[p]);
         bits += h->hlen[p];
     }
+    flush_huffman_bits(gfc, &buffer);
     return bits;
 }
 
@@ -541,7 +586,8 @@ Huffmancode(lame_internal_flags * const gfc, const unsigned int table_select,
 {
     const unsigned int tableindex = resolve_huffman_table(table_select);
     struct huffcodetab const *const h = &ht[tableindex];
-    unsigned int const linbits = h->xlen;
+    int const linbits = (int)h->xlen;
+    HuffmanBuffer buffer = { 0, 0 };
     int     i, bits = 0;
 
     assert(tableindex < 32u);
@@ -549,21 +595,19 @@ Huffmancode(lame_internal_flags * const gfc, const unsigned int table_select,
         return bits;
 
     for (i = start; i < end; i += 2) {
-        int16_t  cbits = 0;
-        uint16_t xbits = 0;
+        int xbits = 0;
         unsigned int xlen = h->xlen;
-        unsigned int ext = 0;
+        unsigned int ext;
         unsigned int x1 = gi->quant.l3_enc[i];
         unsigned int x2 = gi->quant.l3_enc[i + 1];
 
         assert(gi->quant.l3_enc[i] >= 0);
         assert(gi->quant.l3_enc[i+1] >= 0);
 
-        if (x1 != 0u) {
-            if (gi->granule.xr[i] < 0.0f)
-                ext++;
-            cbits--;
-        }
+        /* Sign bits follow the escape bits of each nonzero magnitude. */
+        int const sign1 = x1 != 0u;
+        int const sign2 = x2 != 0u;
+        ext = sign1 & (gi->granule.xr[i] < 0.0f);
 
         if (tableindex > 15u) {
             /* use ESC-words */
@@ -586,26 +630,18 @@ Huffmancode(lame_internal_flags * const gfc, const unsigned int table_select,
             xlen = 16;
         }
 
-        if (x2 != 0u) {
-            ext <<= 1;
-            if (gi->granule.xr[i + 1] < 0.0f)
-                ext++;
-            cbits--;
-        }
-
+        ext = (ext << sign2) | (sign2 & (gi->granule.xr[i + 1] < 0.0f));
         assert((x1 | x2) < 16u);
 
-        x1 = x1 * xlen + x2;
-        xbits -= cbits;
-        cbits += h->hlen[x1];
-
-        assert(cbits <= MAX_LENGTH);
-        assert(xbits <= MAX_LENGTH);
-
-        putbits2(gfc, h->table[x1], cbits);
-        putbits2(gfc, (int)ext, xbits);
-        bits += cbits + xbits;
+        /* hlen includes the signs. Only the escape bits add to that length. */
+        unsigned int const index = x1 * xlen + x2;
+        int const length = h->hlen[index] + xbits;
+        xbits += sign1 + sign2;
+        assert(xbits < MAX_LENGTH);
+        add_huffman_bits(gfc, &buffer, ((uint64_t)h->table[index] << xbits) | ext, length);
+        bits += length;
     }
+    flush_huffman_bits(gfc, &buffer);
     return bits;
 }
 

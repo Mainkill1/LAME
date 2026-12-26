@@ -124,8 +124,9 @@ count_bit_noESC_from3_sse2(const int *ix, const int *end, int xlen,
  *  one cannot move the output.
  *
  *  Two things a caller owes them.  First, every xr[i] * istep must land in
- *  [0, PRECALC_SIZE) once truncated, because that is the subscript handed to
- *  adj[]; the truncating convert answers out-of-range input with
+ *  [0, PRECALC_SIZE) once truncated. Pass the full adj[PRECALC_SIZE] table,
+ *  since the wide loops can load its first 8 or 32 entries at once.
+ *  The truncating convert answers out-of-range input with
  *  INT_MIN where C leaves it undefined, so the two forms agree only inside
  *  the range.  count_bits() establishes this by rejecting a granule whose
  *  xrpow_max exceeds IXMAX_VAL/istep before it ever gets here.  Second, l is

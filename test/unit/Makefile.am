@@ -77,6 +77,7 @@ TESTS += test_preserve_modtime.sh
 TESTS += test_output_complete.sh
 TESTS += test_replaygain_pad_max.sh
 TESTS += test_short_mp3.sh
+TESTS += test_lametest.sh
 TESTS += test_albumart_pipe.sh
 endif
 # The exit status of mp3rtp. It skips where mp3rtp is not built.
@@ -644,4 +645,4 @@ EXTRA_DIST += test_exit_status.sh test_swap_channel.sh test_pipe_length.sh test_
 	test_preset_range.sh test_nogap_files.sh test_brhist_cbr.sh \
 	test_nogap_failures.sh test_decode_swap.sh test_preserve_modtime.sh \
 	test_output_complete.sh test_replaygain_pad_max.sh test_short_mp3.sh \
-	test_albumart_pipe.sh
+	test_albumart_pipe.sh test_lametest.sh

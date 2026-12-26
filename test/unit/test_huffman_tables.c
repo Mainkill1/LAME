@@ -37,6 +37,7 @@
 #include "machine.h"
 #include "encoder.h"
 #include "util.h"
+#include "lame_global_flags.h"
 #include "tables.h"
 
 /**
@@ -100,6 +101,55 @@ test_every_other_table_resolves_to_itself(LAME_UNUSED void **state)
     }
 }
 
+/**
+ * @brief Check the 16 cached lengths for every pair against the codebooks.
+ * @param state Unused CMocka fixture.
+ */
+static void
+test_region_lengths(LAME_UNUSED void **state)
+{
+    lame_t gf = lame_init();
+    assert_non_null(gf);
+    assert_int_equal(lame_init_params(gf), 0);
+    for (int table = 1; table <= 24; ++table) {
+        if (table == 4 || (table > 16 && table < 24))
+            continue;
+        int const slot = table == 16 ? 0 : table == 24 ? 4 : table;
+        int const width = table >= 13 ? 16 : (int)ht[table].xlen;
+        for (int x = 0; x < 16; ++x) {
+            for (int y = 0; y < 16; ++y) {
+                int const length = (x < width && y < width) ? ht[table].hlen[x * width + y] : 0;
+                assert_int_equal(gf->internal_flags->huff_lengths[x][y][slot], length);
+                assert_true(length <= 21);
+            }
+        }
+    }
+    assert_int_equal(lame_close(gf), 0);
+}
+
+/**
+ * @brief Check the bit writer's limit including signs and both escape fields.
+ * @param state Unused CMocka fixture.
+ */
+static void
+test_longest_pair(LAME_UNUSED void **state)
+{
+    unsigned int longest = 0;
+    for (int t = 1; t < 32; ++t) {
+        if (!ht[t].table)
+            continue;
+        unsigned int const width = t < 16 ? ht[t].xlen : 16;
+        unsigned int const extra = t < 16 ? 0 : ht[t].xlen;
+        for (unsigned int x = 0; x < width; ++x)
+            for (unsigned int y = 0; y < width; ++y) {
+                unsigned int const n = ht[t].hlen[x * width + y] + extra * ((x == 15) + (y == 15));
+                if (longest < n)
+                    longest = n;
+            }
+    }
+    assert_int_equal(longest, 36);
+}
+
 int
 main(void)
 {
@@ -107,6 +157,8 @@ main(void)
         cmocka_unit_test(test_every_choosable_table_can_be_written),
         cmocka_unit_test(test_the_table_without_codewords_maps_to_sixteen),
         cmocka_unit_test(test_every_other_table_resolves_to_itself),
+        cmocka_unit_test(test_region_lengths),
+        cmocka_unit_test(test_longest_pair),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

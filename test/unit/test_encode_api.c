@@ -733,7 +733,8 @@ test_lametag_delay_zero_after_nogap_flush(LAME_UNUSED void **state)
     unsigned char frame[2048];
     lame_t  gfp = encoder_new(0, 1);
     int     used = 0, call, n;
-    int     delay, padding;
+    /* The tag parser leaves both fields untouched when the tag is absent. */
+    int delay = -1, padding = -1;
     size_t  got;
 
     assert_int_equal(lame_set_nogap_total(gfp, 2), 0);
@@ -766,6 +767,7 @@ test_lametag_delay_zero_after_nogap_flush(LAME_UNUSED void **state)
     assert_true(n >= 0);
     got = lame_get_lametag_frame(gfp, frame, sizeof frame);
     assert_true(got > 0);
+    delay = padding = -1;
     assert_int_equal(mp3_lame_tag_delay_padding(frame, (long) got, &delay, &padding), 0);
     assert_int_equal(delay, 0);
     assert_int_equal(padding, lame_get_encoder_padding(gfp));

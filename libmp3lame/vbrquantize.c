@@ -365,6 +365,39 @@ guess_scalefac_x34(LAME_UNUSED const FLOAT * xr, LAME_UNUSED const FLOAT * xr34,
 }
 
 
+#if !TAKEHIRO_IEEE754_HACK
+/**
+ * @internal
+ * @brief Bound the squared noise of a band and both adjacent steps.
+ *
+ * At sf_min every scaled magnitude is at most IXMAX_VAL. At the
+ * finest of the three trials this gives M = IXMAX_VAL * 2^(-3*delta/16).
+ * The default quantizer adds adj43[k] in [0.4, 0.6] and truncates.
+ * Allow 5/8 for the change in magnitude, including rounding. By the
+ * derivative of x^(4/3), the reconstruction error before scaling is at
+ * most (5/6) * (M+1)^(1/3). Since M+1 <= 2*max(1,M), the squared
+ * error is below max(1.2, 450 * 2^(-delta/8)) for IXMAX_VAL = 8206.
+ * Round up both constants to powers of two for floating-point headroom.
+ * Integer division rounds the decay up, and the coarsest trial gives the
+ * largest reconstruction scale. No monotonicity of the noise is assumed.
+ *
+ * @param bw Number of coefficients in the band.
+ * @param sf Trial step, strictly greater than sf_min.
+ * @param sf_min First step that fits in the quantizer.
+ * @return A conservative upper bound on the three noise sums.
+ */
+static inline FLOAT
+band_noise_limit(unsigned int bw, uint8_t sf, uint8_t sf_min)
+{
+    int const delta = sf - sf_min - 1;
+    /* The pow20 table includes step 256 for sf == 255. */
+    FLOAT const scale = pow20[sf + 1 + Q_MAX2];
+    FLOAT const decay = pow20[GLOBAL_GAIN_UNITY + Q_MAX2 - delta / 2];
+    return bw * scale * scale * Max(2.f, 512.f * decay);
+}
+#endif
+
+
 /* the find_scalefac* routines calculate
  * a quantization step size which would
  * introduce as much noise as is allowed.
@@ -389,7 +422,11 @@ find_scalefac_x34(const FLOAT * xr, const FLOAT * xr34, FLOAT l3_xmin, unsigned 
             sf += delsf;
         }
         else {
-            uint8_t const bad = tri_calc_sfb_noise_x34(xr, xr34, l3_xmin, bw, sf, did_it, impl);
+            uint8_t bad = 0;
+#if !TAKEHIRO_IEEE754_HACK
+            if (l3_xmin < band_noise_limit(bw, sf, sf_min))
+#endif
+                bad = tri_calc_sfb_noise_x34(xr, xr34, l3_xmin, bw, sf, did_it, impl);
             if (bad) {  /* distortion.  try a smaller scalefactor */
                 sf -= delsf;
             }

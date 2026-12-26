@@ -52,8 +52,8 @@ to a dispatch site in one of two ways. Only the first way follows
 @c vector_implementation() automatically:
 
 <ul>
-<li><b>Directly from the instance.</b> The call site of @c quantize_xrpow()
-passes @c vector_implementation(gfc). When the selector returns a new tier,
+<li><b>Directly from the instance.</b> @c quantize_xrpow() calls
+@c vector_implementation(gfc). When the selector returns a new tier,
 @c quantize_xrpow() gets it at once.</li>
 <li><b>Through a function pointer.</b> The table search is not called directly.
 @c huffman_init() stores one of @c choose_table_c, @c choose_table_sse2,
@@ -140,8 +140,13 @@ The AVX-512 tier has one routine: the quantization loop
 @c quantize.c calls @c count_bits(). So CBR, ABR and the old VBR mode
 (@c --vbr-old) use the AVX-512 tier. The default VBR mode does not use it.
 
-Measured on three CPUs, the tier gives about 6.5% at 320&nbsp;kbit/s on Ice
-Lake, nothing on Zen 5, and costs about 1% on Zen 4. It is enabled on all of
+When all the indices in a full block fit, the AVX2 and AVX-512 loops use a
+register permutation to look up the same @c adj43[] values. AVX2 can select
+from eight values, AVX-512 from 32. Any larger index makes the whole block
+use the original gather. The tails are unchanged.
+
+Before this lookup change the AVX-512 tier gave about 6.5% at 320&nbsp;kbit/s on Ice
+Lake, nothing on Zen 5, and cost about 1% on Zen 4. It is enabled on all of
 them. The dispatch tests only what the CPU can run. It never tests the vendor
 or the model, so the selected routine always follows from the instruction sets
 alone.

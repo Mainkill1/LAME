@@ -256,9 +256,9 @@ extern  "C" {
 #define RESAMPLE_HELD_INPUT (RESAMPLE_FILTER_LENGTH + 2)
         /* the largest output/input rate ratio lame_init_params() accepts */
 #define MAX_UPSAMPLING_RATIO 128
-        double  itime[2]; /* float precision seems to be not enough */
-        sample_t *inbuf_old[2];
-        sample_t *blackfilt[2 * BPC + 1];
+        double itime; /* common input time for both channels */
+        sample_t inbuf_old[2][RESAMPLE_HELD_INPUT];
+        sample_t *blackfilt; /* contiguous FIR windows, allocated only for resampling */
 
         FLOAT   pefirbuf[19];
         
@@ -592,7 +592,6 @@ extern  "C" {
         int     lame_init_params_successful;
         int     lame_encode_frame_init;
         int     iteration_init_init;
-        int     fill_buffer_resample_init;
 
         SessionConfig_t cfg;
         uint16_t nMusicCRC;
@@ -643,6 +642,9 @@ extern  "C" {
         /* used by the frame analyzer */
         plotting_data *pinfo;
         hip_t hip;
+
+        /* Base lengths of all Huffman codes for each pair of magnitudes. */
+        uint8_t huff_lengths[16][16][16];
 
         /* functions to replace with CPU feature optimized versions in takehiro.c */
         int     (*choose_table) (const int *ix, const int *const end, int *const s);

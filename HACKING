@@ -7,8 +7,10 @@ TESTING
 If you make changes, please test.  A fix comes with a test that fails
 without it.
 
-"make check" builds and runs the unit tests in test/unit.  Most of them
-are CMocka programs (test_*.c), the others are shell scripts (test_*.sh).
+Install CMocka and run configure with --enable-unit-tests.  Then "make"
+and "make check" build the project and run the tests in test/unit.  Look
+for the test totals.  With the default configure options the unit tests
+are disabled and "make check" can succeed without running any of them.
 
 There is a python script in the test/ directory which will compare two
 versions of lame using a bunch of CBR and ABR options.  Use it to show
@@ -18,6 +20,16 @@ the lame/test directory, and run:
 
 % cd lame/test
 % ./lametest.py [-w]  CBRABR.op castanets.wav lame_orig lame_new
+
+The comparison fails if an encoder or decoder fails, if it produces no
+output or if there are no tests to run.  Use -m with one encoder to
+generate reference files.  A two-encoder run leaves those files alone.
+
+To test the optional batch converter from the source root, set LAME to
+the built executable.  The recording test also needs FFmpeg, FFprobe
+and local FLAC or Ogg Vorbis recordings under test-media/.
+
+% LAME=./build/frontend/lame python3 -B misc/test_lame_batch.py
 
 The Windows components (ACM codec, DirectShow filter, Blade encoder DLL)
 have their tests in test/clients.  maintainer/gen-build-matrix.ps1 builds
@@ -145,18 +157,8 @@ handled by:
 2.  be sure to free the data in freegfc()
 
 
-If the data to be malloc'd is large and only used in
-certain conditions (like resampling), use the following:  
-this has the disadvantage that it is hard to catch and return error
-flags all the way back up the call stack.
-
-1. Add an initialization variable to the gfc struct: fill_buffer_resample_init
-2. In the resample routine, there should be some code like this:
-
-   if (0==gfc->fill_buffer_resample_init) {
-       gfc->fill_buffer_resample_init=1;
-      /* initialization code: malloc() data, etc */
-   }
-
-3. The data should be free'd in the routine freegfc().
-
+Allocate large optional buffers when they are first needed.  For example,
+fill_buffer_resample() allocates the coefficient table on its first call.
+A null table pointer means initialization is still needed.  Leave it null
+if allocation fails, report the error to the caller and allow a retry.
+Free the table in freegfc().

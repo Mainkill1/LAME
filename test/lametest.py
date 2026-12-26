@@ -8,8 +8,10 @@
 import getopt
 import os
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 
 
 def usage(mesg):
@@ -29,43 +31,46 @@ def usage(mesg):
     print("options:")
     print("   -w   convert mp3's to wav's before comparison")
 
-    sys.exit(0)
+    sys.exit(2)
 
 
-def run(argv):
-    """Run a command, returning True when it succeeded."""
+def run(argv, output_file):
+    """Publish fresh output only after a successful encode or decode."""
     try:
-        return subprocess.call(argv) == 0
+        directory = os.path.dirname(os.path.abspath(output_file))
+        with tempfile.TemporaryDirectory(dir=directory) as work:
+            target = os.path.join(work, "out" + os.path.splitext(output_file)[1])
+            status = subprocess.call(argv + [target])
+            if status != 0:
+                print("%s exited %d producing %s" % (argv[0], status, output_file))
+                return False
+            if os.path.getsize(target) == 0:
+                print("Empty output for " + output_file)
+                return False
+            os.replace(target, output_file)
+            return True
     except OSError as err:
-        print("cannot run %s: %s" % (argv[0], err))
+        print("Cannot produce %s: %s" % (output_file, err))
         return False
 
 
-def read_file(name):
-    """The contents of a file, or None when it cannot be read."""
-    try:
-        with open(name, "rb") as f:
-            return f.read()
-    except OSError:
-        return None
-
-
 def fdiff(name1, name2):
-    """Count the bytes two files differ in, and the size of the larger one.
-
-    A file that cannot be read gives a count of -1.
-    """
-    data1 = read_file(name1)
-    data2 = read_file(name2)
-    if data1 is None or data2 is None:
-        return (-1, 0)
-
-    # Bytes that differ where both files have one, plus the tail of the longer
-    # file, which differs by being there at all.
-    common = min(len(data1), len(data2))
-    diff = sum(1 for i in range(common) if data1[i] != data2[i])
-    diff += abs(len(data1) - len(data2))
-    return (diff, max(len(data1), len(data2)))
+    """Return the number of differing bytes and the larger file size."""
+    diff = size = 0
+    try:
+        with open(name1, "rb") as first, open(name2, "rb") as second:
+            while True:
+                a = first.read(65536)
+                b = second.read(65536)
+                if not a and not b:
+                    return diff, size
+                size += max(len(a), len(b))
+                if a != b:
+                    diff += abs(len(a) - len(b))
+                    diff += sum(x != y for x, y in zip(a, b))
+    except OSError as err:
+        print(err)
+        return -1, 0
 
 
 def compare(name1, name2, decoder):
@@ -76,7 +81,8 @@ def compare(name1, name2, decoder):
     if decoder:
         print("converting mp3 to wav for comparison...")
         for name in (name1, name2):
-            run([decoder, "--quiet", "--mp3input", "--decode", name])
+            if not run([decoder, "--quiet", "--mp3input", "--decode", name], name + ".wav"):
+                return 0
         name1 = name1 + ".wav"
         name2 = name2 + ".wav"
 
@@ -97,23 +103,9 @@ def compare(name1, name2, decoder):
 
 def encode(lame, options, input_file, output_file):
     """Encode input_file to output_file, replacing any previous output."""
-    try:
-        os.remove(output_file)
-    except OSError:
-        pass
-    argv = [lame, "--quiet"] + shlex.split(options) + [input_file, output_file]
-    print(" ".join(argv))
-    run(argv)
-
-
-def find_executable(name):
-    """Whether name can be run, either as given or from PATH."""
-    if os.path.isfile(name):
-        return os.access(name, os.X_OK)
-    for directory in os.environ.get("PATH", "").split(os.pathsep) + [os.curdir]:
-        if os.access(os.path.join(directory, name), os.X_OK):
-            return True
-    return False
+    argv = [lame, "--quiet"] + shlex.split(options) + [input_file]
+    print(" ".join(argv + [output_file]))
+    return run(argv, output_file)
 
 
 def main():
@@ -123,12 +115,12 @@ def main():
         usage("ERROR: " + str(val))
 
     decode = False
-    lame2 = "none"
+    make_ref = False
     for opt in optlist:
         if opt[0] == "-w":
             decode = True
         elif opt[0] == "-m":
-            lame2 = "makeref"
+            make_ref = True
             print(os.linesep + "Generating reference output")
 
     if len(args) < 3:
@@ -136,32 +128,28 @@ def main():
     if len(args) > 4:
         usage("Too many arguments.")
 
-    if lame2 == "makeref":
-        if len(args) != 3:
-            usage("Too many arguments for -r/-m mode.")
-    elif len(args) == 3:
-        lame2 = "ref"
+    if make_ref and len(args) != 3:
+        usage("Too many arguments for -m mode.")
 
     options_file = os.path.normpath(os.path.expanduser(args[0]))
     input_file = os.path.normpath(os.path.expanduser(args[1]))
-    lame1 = os.path.normpath(os.path.expanduser(args[2]))
-    if len(args) >= 4:
-        lame2 = os.path.normpath(os.path.expanduser(args[3]))
+    lame1 = os.path.expanduser(args[2])
+    lame2 = os.path.expanduser(args[3]) if len(args) == 4 else None
 
     if not os.access(options_file, os.R_OK):
         usage(options_file + " not readable")
     if not os.access(input_file, os.R_OK):
         usage(input_file + " not readable")
-    if not find_executable(lame1):
+    if not shutil.which(lame1):
         usage(lame1 + " is not executable")
-    if lame2 not in ("ref", "makeref") and not find_executable(lame2):
+    if lame2 is not None and not shutil.which(lame2):
         usage(lame2 + " is not executable")
 
     # Decoding back to wav uses the encoder under test, so that the comparison
     # does not depend on whichever lame happens to be installed.
     decoder = lame1 if decode else None
 
-    basename = input_file.replace(".wav", "") + "." + os.path.basename(options_file)
+    basename = os.path.splitext(input_file)[0] + "." + os.path.basename(options_file)
 
     num_ok = 0
     n = 0
@@ -175,33 +163,37 @@ def main():
             name2 = "%s.%dref.mp3" % (basename, n)
 
             print()
-            if lame2 == "ref":
+            if lame2 is None and not make_ref:
                 print("executable:      ", lame1)
                 print("options:         ", line)
                 print("input:           ", input_file)
                 print("reference output:", name2)
-                encode(lame1, line, input_file, name1)
-                num_ok += compare(name1, name2, decoder)
-            elif lame2 == "makeref":
+                if encode(lame1, line, input_file, name1):
+                    num_ok += compare(name1, name2, decoder)
+            elif make_ref:
                 print("executable: ", lame1)
                 print("options:    ", line)
                 print("input:      ", input_file)
                 print("output:     ", name2)
-                encode(lame1, line, input_file, name2)
+                num_ok += encode(lame1, line, input_file, name2)
             else:
                 print("executable:  ", lame1)
                 print("executable2: ", lame2)
                 print("options:     ", line)
                 print("input:       ", input_file)
-                encode(lame1, line, input_file, name1)
-                encode(lame2, line, input_file, name2)
-                num_ok += compare(name1, name2, decoder)
+                # A two-build comparison must leave the stored reference alone.
+                name2 = "%s.%dother.mp3" % (basename, n)
+                if (encode(lame1, line, input_file, name1)
+                        and encode(lame2, line, input_file, name2)):
+                    num_ok += compare(name1, name2, decoder)
 
-    if lame2 != "makeref":
+    if not n:
+        print("No tests in " + options_file)
+        return 1
+    if not make_ref:
         print(os.linesep + "Number of tests which passed: ", num_ok)
         print("Number of tests which failed: ", n - num_ok)
-        return 0 if num_ok == n else 1
-    return 0
+    return 0 if num_ok == n else 1
 
 
 if __name__ == "__main__":

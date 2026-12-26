@@ -33,7 +33,6 @@
 #include "util.h"
 #include "tables.h"
 
-#define PRECOMPUTE
 #if defined(__FreeBSD__) && !defined(__alpha__)
 # include <machine/floatingpoint.h>
 #endif
@@ -166,23 +165,9 @@ free_init_state(lame_internal_flags * const gfc)
 void
 freegfc(lame_internal_flags * const gfc)
 {                       /* bit stream structure */
-    int     i;
-
     if (gfc == 0) return;
 
-    for (i = 0; i <= 2 * BPC; i++)
-        if (gfc->sv_enc.blackfilt[i] != NULL) {
-            free(gfc->sv_enc.blackfilt[i]);
-            gfc->sv_enc.blackfilt[i] = NULL;
-        }
-    if (gfc->sv_enc.inbuf_old[0]) {
-        free(gfc->sv_enc.inbuf_old[0]);
-        gfc->sv_enc.inbuf_old[0] = NULL;
-    }
-    if (gfc->sv_enc.inbuf_old[1]) {
-        free(gfc->sv_enc.inbuf_old[1]);
-        gfc->sv_enc.inbuf_old[1] = NULL;
-    }
+    free(gfc->sv_enc.blackfilt);
 
     if (gfc->bs.buf != NULL) {
         free(gfc->bs.buf);
@@ -581,22 +566,31 @@ gcd(int i, int j)
 }
 
 
-
+/**
+ * @internal
+ * @brief Filter both channels at a common sequence of input times.
+ * @param gfc encoder state.
+ * @param mfbuf output buffers, with mf_size samples already filled.
+ * @param desired_len maximum number of new samples per channel.
+ * @param inbuf input buffers.
+ * @param len input samples available per channel.
+ * @param num_used on success, input samples consumed per channel.
+ * @return samples produced per channel, or -1 on allocation failure.
+ */
 static int
-fill_buffer_resample(lame_internal_flags * gfc,
-                     sample_t * outbuf,
-                     int desired_len, sample_t const *inbuf, int len, int *num_used, int ch)
+fill_buffer_resample(lame_internal_flags *gfc, sample_t *const mfbuf[2], int desired_len,
+                     sample_t const *const inbuf[2], int len, int *num_used)
 {
     SessionConfig_t const *const cfg = &gfc->cfg;
     EncStateVar_t *esv = &gfc->sv_enc;
     double  resample_ratio = (double)cfg->samplerate_in / (double)cfg->samplerate_out;
-    int     BLACKSIZE;
+    int taps;
     FLOAT   offset;
     int     i, j = 0, k;
     int     filter_l;
-    int     alloc_failed;
     FLOAT   fcn, intratio;
-    FLOAT  *inbuf_old;
+    int const mf_size = esv->mf_size;
+    int ch;
     int     bpc;             /* number of convolution functions to pre-compute */
     bpc = cfg->samplerate_out / gcd(cfg->samplerate_out, cfg->samplerate_in);
     if (bpc > BPC)
@@ -610,64 +604,39 @@ fill_buffer_resample(lame_internal_flags * gfc,
     filter_l += intratio; /* unless resample_ratio=int, it must be even */
 
 
-    BLACKSIZE = filter_l + 1; /* size of data needed for FIR */
+    taps = filter_l + 1; /* size of data needed for FIR */
 
-    if (gfc->fill_buffer_resample_init == 0) {
-        esv->inbuf_old[0] = lame_calloc(sample_t, BLACKSIZE);
-        esv->inbuf_old[1] = lame_calloc(sample_t, BLACKSIZE);
-        for (i = 0; i <= 2 * bpc; ++i)
-            esv->blackfilt[i] = lame_calloc(sample_t, BLACKSIZE);
-
-        alloc_failed = (esv->inbuf_old[0] == NULL || esv->inbuf_old[1] == NULL);
-        for (i = 0; i <= 2 * bpc; ++i) {
-            if (esv->blackfilt[i] == NULL) {
-                alloc_failed = 1;
-            }
-        }
-        if (alloc_failed) {
-            if (esv->inbuf_old[0]) {
-                free(esv->inbuf_old[0]);
-                esv->inbuf_old[0] = 0;
-            }
-            if (esv->inbuf_old[1]) {
-                free(esv->inbuf_old[1]);
-                esv->inbuf_old[1] = 0;
-            }
-            for (i = 0; i <= 2 * bpc; ++i) {
-                if (esv->blackfilt[i]) {
-                    free(esv->blackfilt[i]);
-                    esv->blackfilt[i] = 0;
-                }
-            }
+    if (esv->blackfilt == NULL) {
+        /* At most (2 * BPC + 1) windows of RESAMPLE_HELD_INPUT samples. */
+        size_t const windows = 2 * bpc + 1;
+        esv->blackfilt = lame_calloc(sample_t, windows * taps);
+        if (esv->blackfilt == NULL) {
             ERRORF(gfc, "Error: can't allocate resample buffers\n");
             return -1;
         }
 
-        esv->itime[0] = 0;
-        esv->itime[1] = 0;
+        esv->itime = 0;
 
         /* precompute blackman filter coefficients */
         for (j = 0; j <= 2 * bpc; j++) {
+            sample_t *const window = esv->blackfilt + j * taps;
             FLOAT   sum = 0.;
             offset = (j - bpc) / (2. * bpc);
             for (i = 0; i <= filter_l; i++)
-                sum += esv->blackfilt[j][i] = blackman(i - offset, fcn, filter_l);
+                sum += window[i] = blackman(i - offset, fcn, filter_l);
             for (i = 0; i <= filter_l; i++)
-                esv->blackfilt[j][i] /= sum;
+                window[i] /= sum;
         }
-        gfc->fill_buffer_resample_init = 1;
     }
-
-    inbuf_old = esv->inbuf_old[ch];
 
     /* time of j'th element in inbuf = itime + j/ifreq; */
     /* time of k'th element in outbuf   =  j/ofreq */
     for (k = 0; k < desired_len; k++) {
         double  time0 = k * resample_ratio; /* time of k'th output sample */
-        FLOAT   xvalue;
-        int     joff;
+        int joff;
+        sample_t const *window;
 
-        j = floor(time0 - esv->itime[ch]);
+        j = floor(time0 - esv->itime);
 
         /* check if we need more input data */
         if ((filter_l + j - filter_l / 2) >= len)
@@ -675,10 +644,10 @@ fill_buffer_resample(lame_internal_flags * gfc,
 
         /* blackman filter.  by default, window centered at j+.5(filter_l%2) */
         /* but we want a window centered at time0.   */
-        offset = (time0 - esv->itime[ch] - (j + .5 * (filter_l % 2)));
+        offset = (time0 - esv->itime - (j + .5 * (filter_l % 2)));
         /* offset is bounded to [-0.5, +0.5) by construction, so joff below
-           always lands within blackfilt[0 .. 2*bpc] and never over-indexes
-           the table: for a non-integer resample ratio filter_l is odd, making
+           always selects one of the 2*bpc + 1 precomputed windows
+           in the table: for a non-integer resample ratio filter_l is odd, making
            offset the fractional part of (time0 - itime) minus 0.5; for a
            (near-)integer ratio the intratio branch above is only taken when
            the ratio is an *exact* integer (samplerate_in an exact multiple of
@@ -687,56 +656,38 @@ fill_buffer_resample(lame_internal_flags * gfc,
            assert is a development-time sanity check, compiled out under NDEBUG. */
         assert(fabs(offset) <= .501);
 
-        /* find the closest precomputed window for this offset: */
+        /* Find the closest precomputed window for this offset. */
         joff = floor((offset * 2 * bpc) + bpc + .5);
-
-        xvalue = 0.;
-        for (i = 0; i <= filter_l; ++i) {
-            int const j2 = i + j - filter_l / 2;
-            sample_t y;
-            assert(j2 < len);
-            assert(j2 + BLACKSIZE >= 0);
-            y = (j2 < 0) ? inbuf_old[BLACKSIZE + j2] : inbuf[j2];
-#ifdef PRECOMPUTE
-            xvalue += y * esv->blackfilt[joff][i];
-#else
-            xvalue += y * blackman(i - offset, fcn, filter_l); /* very slow! */
-#endif
+        window = esv->blackfilt + joff * taps;
+        /* The last tap bounds all reads from the current input block. */
+        assert(j + filter_l - filter_l / 2 < len);
+        for (ch = 0; ch < cfg->channels_out; ++ch) {
+            FLOAT value = 0;
+            sample_t const *const history = esv->inbuf_old[ch];
+            sample_t const *const input = inbuf[ch];
+            for (i = 0; i <= filter_l; ++i) {
+                int const j2 = i + j - filter_l / 2;
+                /* Negative indices count back from the end of this channel's history. */
+                sample_t const *const src = j2 < 0 ? history + taps : input;
+                assert(j2 + taps >= 0);
+                sample_t const coeff = window[i];
+                value += src[j2] * coeff;
+            }
+            mfbuf[ch][mf_size + k] = value;
         }
-        outbuf[k] = xvalue;
     }
 
-
-    /* k = number of samples added to outbuf */
-    /* last k sample used data from [j-filter_l/2,j+filter_l-filter_l/2]  */
-
-    /* how many samples of input data were used:  */
+    /* Retain the input needed by the next window, including partial blocks. */
     *num_used = Min(len, filter_l + j - filter_l / 2);
+    esv->itime += *num_used - k * resample_ratio;
 
-    /* adjust our input time counter.  Incriment by the number of samples used,
-     * then normalize so that next output sample is at time 0, next
-     * input buffer is at time itime[ch] */
-    esv->itime[ch] += *num_used - k * resample_ratio;
-
-    /* save the last BLACKSIZE samples into the inbuf_old buffer */
-    if (*num_used >= BLACKSIZE) {
-        for (i = 0; i < BLACKSIZE; i++)
-            inbuf_old[i] = inbuf[*num_used + i - BLACKSIZE];
-    }
-    else {
-        /* shift in *num_used samples into inbuf_old  */
-        int const n_shift = BLACKSIZE - *num_used; /* number of samples to shift */
-
-        /* shift n_shift samples by *num_used, to make room for the
-         * num_used new samples */
-        for (i = 0; i < n_shift; ++i)
-            inbuf_old[i] = inbuf_old[i + *num_used];
-
-        /* shift in the *num_used samples */
-        for (j = 0; i < BLACKSIZE; ++i, ++j)
-            inbuf_old[i] = inbuf[j];
-
-        assert(j == *num_used);
+    for (ch = 0; ch < cfg->channels_out; ++ch) {
+        sample_t *const history = esv->inbuf_old[ch];
+        int const keep = Min(*num_used, taps);
+        int const retained = taps - keep;
+        if (retained > 0)
+            memmove(history, history + keep, retained * sizeof(*history));
+        memcpy(history + retained, inbuf[ch] + (*num_used - keep), keep * sizeof(*history));
     }
     return k;           /* return the number samples created at the new samplerate */
 }
@@ -763,14 +714,9 @@ fill_buffer(lame_internal_flags * gfc,
 
     /* copy in new samples into mfbuf, with resampling if necessary */
     if (isResamplingNecessary(cfg)) {
-        do {
-            nout =
-                fill_buffer_resample(gfc, &mfbuf[ch][mf_size],
-                                     framesize, in_buffer[ch], nsamples, n_in, ch);
-            if (nout < 0) {
-                return -1;
-            }
-        } while (++ch < nch);
+        nout = fill_buffer_resample(gfc, mfbuf, framesize, in_buffer, nsamples, n_in);
+        if (nout < 0)
+            return -1;
         *n_out = nout;
     }
     else {
