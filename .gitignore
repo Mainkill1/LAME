@@ -1,0 +1,14 @@
+# Local source audio, example output and build directories
+/test-media/
+/mp3-out/
+/build/
+
+# Private recording studies, listening files and their local assertions
+/review/results/
+/review/COMPACT.md
+/review/CONVERSION.md
+/review/INITIAL.md
+/review/PERFORMANCE.md
+/review/QUALITY.md
+/review/REPRODUCE.md
+/review/test_local_quality.py

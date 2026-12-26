@@ -1,0 +1,375 @@
+diff --git a/HACKING b/HACKING
+index a1a9970..a7eee56 100644
+--- a/HACKING
++++ b/HACKING
+@@ -7,8 +7,10 @@ TESTING
+ If you make changes, please test.  A fix comes with a test that fails
+ without it.
+ 
+-"make check" builds and runs the unit tests in test/unit.  Most of them
+-are CMocka programs (test_*.c), the others are shell scripts (test_*.sh).
++Install CMocka and run configure with --enable-unit-tests.  Then "make"
++and "make check" build the project and run the tests in test/unit.  Look
++for the test totals.  With the default configure options the unit tests
++are disabled and "make check" can succeed without running any of them.
+ 
+ There is a python script in the test/ directory which will compare two
+ versions of lame using a bunch of CBR and ABR options.  Use it to show
+diff --git a/test/lametest.py b/test/lametest.py
+index 998ab63..3f6f636 100755
+--- a/test/lametest.py
++++ b/test/lametest.py
+@@ -8,8 +8,10 @@
+ import getopt
+ import os
+ import shlex
++import shutil
+ import subprocess
+ import sys
++import tempfile
+ 
+ 
+ def usage(mesg):
+@@ -29,43 +31,46 @@ def usage(mesg):
+     print("options:")
+     print("   -w   convert mp3's to wav's before comparison")
+ 
+-    sys.exit(0)
++    sys.exit(2)
+ 
+ 
+-def run(argv):
+-    """Run a command, returning True when it succeeded."""
++def run(argv, output_file):
++    """Publish fresh output only after a successful encode or decode."""
+     try:
+-        return subprocess.call(argv) == 0
++        directory = os.path.dirname(os.path.abspath(output_file))
++        with tempfile.TemporaryDirectory(dir=directory) as work:
++            target = os.path.join(work, "out" + os.path.splitext(output_file)[1])
++            status = subprocess.call(argv + [target])
++            if status != 0:
++                print("%s exited %d producing %s" % (argv[0], status, output_file))
++                return False
++            if os.path.getsize(target) == 0:
++                print("Empty output for " + output_file)
++                return False
++            os.replace(target, output_file)
++            return True
+     except OSError as err:
+-        print("cannot run %s: %s" % (argv[0], err))
++        print("Cannot produce %s: %s" % (output_file, err))
+         return False
+ 
+ 
+-def read_file(name):
+-    """The contents of a file, or None when it cannot be read."""
+-    try:
+-        with open(name, "rb") as f:
+-            return f.read()
+-    except OSError:
+-        return None
+-
+-
+ def fdiff(name1, name2):
+-    """Count the bytes two files differ in, and the size of the larger one.
+-
+-    A file that cannot be read gives a count of -1.
+-    """
+-    data1 = read_file(name1)
+-    data2 = read_file(name2)
+-    if data1 is None or data2 is None:
+-        return (-1, 0)
+-
+-    # Bytes that differ where both files have one, plus the tail of the longer
+-    # file, which differs by being there at all.
+-    common = min(len(data1), len(data2))
+-    diff = sum(1 for i in range(common) if data1[i] != data2[i])
+-    diff += abs(len(data1) - len(data2))
+-    return (diff, max(len(data1), len(data2)))
++    """Return the number of differing bytes and the larger file size."""
++    diff = size = 0
++    try:
++        with open(name1, "rb") as first, open(name2, "rb") as second:
++            while True:
++                a = first.read(65536)
++                b = second.read(65536)
++                if not a and not b:
++                    return diff, size
++                size += max(len(a), len(b))
++                if a != b:
++                    diff += abs(len(a) - len(b))
++                    diff += sum(x != y for x, y in zip(a, b))
++    except OSError as err:
++        print(err)
++        return -1, 0
+ 
+ 
+ def compare(name1, name2, decoder):
+@@ -76,7 +81,8 @@ def compare(name1, name2, decoder):
+     if decoder:
+         print("converting mp3 to wav for comparison...")
+         for name in (name1, name2):
+-            run([decoder, "--quiet", "--mp3input", "--decode", name])
++            if not run([decoder, "--quiet", "--mp3input", "--decode", name], name + ".wav"):
++                return 0
+         name1 = name1 + ".wav"
+         name2 = name2 + ".wav"
+ 
+@@ -97,23 +103,9 @@ def compare(name1, name2, decoder):
+ 
+ def encode(lame, options, input_file, output_file):
+     """Encode input_file to output_file, replacing any previous output."""
+-    try:
+-        os.remove(output_file)
+-    except OSError:
+-        pass
+-    argv = [lame, "--quiet"] + shlex.split(options) + [input_file, output_file]
+-    print(" ".join(argv))
+-    run(argv)
+-
+-
+-def find_executable(name):
+-    """Whether name can be run, either as given or from PATH."""
+-    if os.path.isfile(name):
+-        return os.access(name, os.X_OK)
+-    for directory in os.environ.get("PATH", "").split(os.pathsep) + [os.curdir]:
+-        if os.access(os.path.join(directory, name), os.X_OK):
+-            return True
+-    return False
++    argv = [lame, "--quiet"] + shlex.split(options) + [input_file]
++    print(" ".join(argv + [output_file]))
++    return run(argv, output_file)
+ 
+ 
+ def main():
+@@ -123,12 +115,12 @@ def main():
+         usage("ERROR: " + str(val))
+ 
+     decode = False
+-    lame2 = "none"
++    make_ref = False
+     for opt in optlist:
+         if opt[0] == "-w":
+             decode = True
+         elif opt[0] == "-m":
+-            lame2 = "makeref"
++            make_ref = True
+             print(os.linesep + "Generating reference output")
+ 
+     if len(args) < 3:
+@@ -136,32 +128,28 @@ def main():
+     if len(args) > 4:
+         usage("Too many arguments.")
+ 
+-    if lame2 == "makeref":
+-        if len(args) != 3:
+-            usage("Too many arguments for -r/-m mode.")
+-    elif len(args) == 3:
+-        lame2 = "ref"
++    if make_ref and len(args) != 3:
++        usage("Too many arguments for -m mode.")
+ 
+     options_file = os.path.normpath(os.path.expanduser(args[0]))
+     input_file = os.path.normpath(os.path.expanduser(args[1]))
+-    lame1 = os.path.normpath(os.path.expanduser(args[2]))
+-    if len(args) >= 4:
+-        lame2 = os.path.normpath(os.path.expanduser(args[3]))
++    lame1 = os.path.expanduser(args[2])
++    lame2 = os.path.expanduser(args[3]) if len(args) == 4 else None
+ 
+     if not os.access(options_file, os.R_OK):
+         usage(options_file + " not readable")
+     if not os.access(input_file, os.R_OK):
+         usage(input_file + " not readable")
+-    if not find_executable(lame1):
++    if not shutil.which(lame1):
+         usage(lame1 + " is not executable")
+-    if lame2 not in ("ref", "makeref") and not find_executable(lame2):
++    if lame2 is not None and not shutil.which(lame2):
+         usage(lame2 + " is not executable")
+ 
+     # Decoding back to wav uses the encoder under test, so that the comparison
+     # does not depend on whichever lame happens to be installed.
+     decoder = lame1 if decode else None
+ 
+-    basename = input_file.replace(".wav", "") + "." + os.path.basename(options_file)
++    basename = os.path.splitext(input_file)[0] + "." + os.path.basename(options_file)
+ 
+     num_ok = 0
+     n = 0
+@@ -175,33 +163,37 @@ def main():
+             name2 = "%s.%dref.mp3" % (basename, n)
+ 
+             print()
+-            if lame2 == "ref":
++            if lame2 is None and not make_ref:
+                 print("executable:      ", lame1)
+                 print("options:         ", line)
+                 print("input:           ", input_file)
+                 print("reference output:", name2)
+-                encode(lame1, line, input_file, name1)
+-                num_ok += compare(name1, name2, decoder)
+-            elif lame2 == "makeref":
++                if encode(lame1, line, input_file, name1):
++                    num_ok += compare(name1, name2, decoder)
++            elif make_ref:
+                 print("executable: ", lame1)
+                 print("options:    ", line)
+                 print("input:      ", input_file)
+                 print("output:     ", name2)
+-                encode(lame1, line, input_file, name2)
++                num_ok += encode(lame1, line, input_file, name2)
+             else:
+                 print("executable:  ", lame1)
+                 print("executable2: ", lame2)
+                 print("options:     ", line)
+                 print("input:       ", input_file)
+-                encode(lame1, line, input_file, name1)
+-                encode(lame2, line, input_file, name2)
+-                num_ok += compare(name1, name2, decoder)
+-
+-    if lame2 != "makeref":
++                # A two-build comparison must leave the stored reference alone.
++                name2 = "%s.%dother.mp3" % (basename, n)
++                if (encode(lame1, line, input_file, name1)
++                        and encode(lame2, line, input_file, name2)):
++                    num_ok += compare(name1, name2, decoder)
++
++    if not n:
++        print("No tests in " + options_file)
++        return 1
++    if not make_ref:
+         print(os.linesep + "Number of tests which passed: ", num_ok)
+         print("Number of tests which failed: ", n - num_ok)
+-        return 0 if num_ok == n else 1
+-    return 0
++    return 0 if num_ok == n else 1
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/test/unit/Makefile.am b/test/unit/Makefile.am
+index dc55d75..cc712c2 100644
+--- a/test/unit/Makefile.am
++++ b/test/unit/Makefile.am
+@@ -77,6 +77,7 @@ TESTS += test_preserve_modtime.sh
+ TESTS += test_output_complete.sh
+ TESTS += test_replaygain_pad_max.sh
+ TESTS += test_short_mp3.sh
++TESTS += test_lametest.sh
+ TESTS += test_albumart_pipe.sh
+ endif
+ # The exit status of mp3rtp. It skips where mp3rtp is not built.
+@@ -644,4 +645,4 @@ EXTRA_DIST += test_exit_status.sh test_swap_channel.sh test_pipe_length.sh test_
+ 	test_preset_range.sh test_nogap_files.sh test_brhist_cbr.sh \
+ 	test_nogap_failures.sh test_decode_swap.sh test_preserve_modtime.sh \
+ 	test_output_complete.sh test_replaygain_pad_max.sh test_short_mp3.sh \
+-	test_albumart_pipe.sh
++	test_albumart_pipe.sh test_lametest.sh
+diff --git a/test/unit/Makefile.in b/test/unit/Makefile.in
+index 968c094..7506c9f 100644
+--- a/test/unit/Makefile.in
++++ b/test/unit/Makefile.in
+@@ -163,6 +163,7 @@ host_triplet = @host@
+ @ENABLE_UNIT_TESTS_TRUE@@WITH_LAME_FRONTEND_TRUE@	test_output_complete.sh \
+ @ENABLE_UNIT_TESTS_TRUE@@WITH_LAME_FRONTEND_TRUE@	test_replaygain_pad_max.sh \
+ @ENABLE_UNIT_TESTS_TRUE@@WITH_LAME_FRONTEND_TRUE@	test_short_mp3.sh \
++@ENABLE_UNIT_TESTS_TRUE@@WITH_LAME_FRONTEND_TRUE@	test_lametest.sh \
+ @ENABLE_UNIT_TESTS_TRUE@@WITH_LAME_FRONTEND_TRUE@	test_albumart_pipe.sh
+ # The exit status of mp3rtp. It skips where mp3rtp is not built.
+ @ENABLE_UNIT_TESTS_TRUE@@HAVE_SOCKETS_TRUE@am__append_5 = test_mp3rtp_status.sh
+@@ -1701,7 +1702,7 @@ EXTRA_DIST = test_choose_table_vector.c test_quantize_lines_vector.c \
+ 	test_brhist_cbr.sh test_nogap_failures.sh test_decode_swap.sh \
+ 	test_preserve_modtime.sh test_output_complete.sh \
+ 	test_replaygain_pad_max.sh test_short_mp3.sh \
+-	test_albumart_pipe.sh
++	test_albumart_pipe.sh test_lametest.sh
+ all: all-am
+ 
+ .SUFFIXES:
+diff --git a/test/unit/test_lametest.sh b/test/unit/test_lametest.sh
+new file mode 100644
+index 0000000..24607ea
+--- /dev/null
++++ b/test/unit/test_lametest.sh
+@@ -0,0 +1,80 @@
++#!/bin/sh
++# Exercise the comparison script with the built encoder and a single option.
++set -eu
++: "${abs_top_builddir:?}" "${abs_top_srcdir:?}"
++command -v python3 >/dev/null 2>&1 || { echo "SKIP no python3"; exit 77; }
++lame=$abs_top_builddir/frontend/lame
++test -x "$lame" || lame=$lame.exe
++test -x "$lame"
++script=$abs_top_srcdir/test/lametest.py
++work=$(mktemp -d ./test_lametest.XXXXXX)
++trap 'rm -rf "$work"' EXIT HUP INT TERM
++(
++    cd "$work"
++    cat "$abs_top_srcdir/testcase.wav" >input.wav
++    printf '%s\n' '-V2' >test.op
++    rc=0
++    python3 "$script" -m test.op input.wav "$lame"
++    test -s input.test.op.1ref.mp3
++    cp input.test.op.1ref.mp3 check-source.mp3
++    python3 "$script" test.op input.wav "$lame"
++    printf '%s\n' '-b 128 -t' >test.op
++    python3 "$script" test.op input.wav "$lame" "$lame"
++    if ! cmp -s check-source.mp3 input.test.op.1ref.mp3; then
++        echo "FAIL two-build comparison changed the saved reference"
++        rc=1
++    fi
++    if python3 "$script" test.op input.wav "$lame"; then
++        echo "FAIL the reference has a different bitrate and tag"
++        rc=1
++    fi
++    printf '%s\n' '-V2' >test.op
++
++    # Some builds cannot decode. Others replace .mp3 with .wav by default.
++    if "$lame" --quiet --decode input.test.op.1ref.mp3 check.wav; then
++        if ! python3 "$script" -w test.op input.wav "$lame" "$lame"; then
++            echo "FAIL comparing two successful decodes"
++            rc=1
++        fi
++    fi
++    # A failed decode must never compare stale output left by a prior run.
++    cp input.wav input.test.op.1.mp3.wav
++    cp input.wav input.test.op.1ref.mp3.wav
++    : >input.test.op.1ref.mp3
++    if python3 "$script" -w test.op input.wav "$lame"; then
++        echo "FAIL a missing stream passed the decoded comparison"
++        rc=1
++    fi
++
++    # LAME can finish a partial MP3 before returning an error. Use raw stereo
++    # samples ending with a single left channel to exercise this path.
++    printf '%s\n' '-r -m s --bitwidth 16' >test.op
++    printf '\000\000' >>input.wav
++    if ! "$lame" --quiet -r -m s --bitwidth 16 input.wav partial.mp3 && test -s partial.mp3; then
++        if python3 "$script" test.op input.wav "$lame" "$lame"; then
++            echo "FAIL two failed encodes with matching output passed"
++            rc=1
++        fi
++    fi
++
++    printf '%s\n' '--invalid-option-for-this-test' >test.op
++    cp check-source.mp3 input.test.op.1ref.mp3
++    if python3 "$script" -m test.op input.wav "$lame"; then
++        echo "FAIL failed reference generation returned success"
++        rc=1
++    fi
++    if ! cmp -s check-source.mp3 input.test.op.1ref.mp3; then
++        echo "FAIL failed reference generation replaced a good reference"
++        rc=1
++    fi
++    if python3 "$script" test.op input.wav "$lame" missing-encoder; then
++        echo "FAIL a missing encoder passed"
++        rc=1
++    fi
++    : >test.op
++    if python3 "$script" test.op input.wav "$lame" "$lame"; then
++        echo "FAIL empty test set passed"
++        rc=1
++    fi
++    exit "$rc"
++)

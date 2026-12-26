@@ -1,0 +1,21 @@
+diff --git a/libmp3lame/bitstream.c b/libmp3lame/bitstream.c
+index 335baae..8f83785 100644
+--- a/libmp3lame/bitstream.c
++++ b/libmp3lame/bitstream.c
+@@ -602,8 +602,14 @@ Huffmancode(lame_internal_flags * const gfc, const unsigned int table_select,
+         assert(cbits <= MAX_LENGTH);
+         assert(xbits <= MAX_LENGTH);
+ 
+-        putbits2(gfc, h->table[x1], cbits);
+-        putbits2(gfc, (int)ext, xbits);
++        /* Write the code and its extension together when both fit. */
++        if (cbits + xbits < MAX_LENGTH - 2) {
++            unsigned int const word = ((unsigned int)h->table[x1] << xbits) | ext;
++            putbits2(gfc, (int)word, cbits + xbits);
++        } else {
++            putbits2(gfc, h->table[x1], cbits);
++            putbits2(gfc, (int)ext, xbits);
++        }
+         bits += cbits + xbits;
+     }
+     return bits;

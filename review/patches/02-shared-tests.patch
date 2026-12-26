@@ -1,0 +1,387 @@
+diff --git a/configure b/configure
+index 52653a7..52a45d7 100755
+--- a/configure
++++ b/configure
+@@ -643,6 +643,8 @@ LTLIBOBJS
+ LIBOBJS
+ HAVE_SOCKETS_FALSE
+ HAVE_SOCKETS_TRUE
++NEED_TEST_ARCHIVE_FALSE
++NEED_TEST_ARCHIVE_TRUE
+ ENABLE_UNIT_TESTS_FALSE
+ ENABLE_UNIT_TESTS_TRUE
+ CMOCKA_LIBS
+@@ -22553,6 +22555,13 @@ else
+   ENABLE_UNIT_TESTS_TRUE='#'
+   ENABLE_UNIT_TESTS_FALSE=
+ fi
++ if test "x${enable_unit_tests}" = "xyes" && test "x${enable_static}" = "xno"; then
++  NEED_TEST_ARCHIVE_TRUE=
++  NEED_TEST_ARCHIVE_FALSE='#'
++else
++  NEED_TEST_ARCHIVE_TRUE='#'
++  NEED_TEST_ARCHIVE_FALSE=
++fi
+ 
+  if test "x${lame_have_sockets}" = "xyes"; then
+   HAVE_SOCKETS_TRUE=
+@@ -22726,6 +22735,10 @@ if test -z "${ENABLE_UNIT_TESTS_TRUE}" && test -z "${ENABLE_UNIT_TESTS_FALSE}";
+   as_fn_error $? "conditional \"ENABLE_UNIT_TESTS\" was never defined.
+ Usually this means the macro was only invoked conditionally." "$LINENO" 5
+ fi
++if test -z "${NEED_TEST_ARCHIVE_TRUE}" && test -z "${NEED_TEST_ARCHIVE_FALSE}"; then
++  as_fn_error $? "conditional \"NEED_TEST_ARCHIVE\" was never defined.
++Usually this means the macro was only invoked conditionally." "$LINENO" 5
++fi
+ if test -z "${HAVE_SOCKETS_TRUE}" && test -z "${HAVE_SOCKETS_FALSE}"; then
+   as_fn_error $? "conditional \"HAVE_SOCKETS\" was never defined.
+ Usually this means the macro was only invoked conditionally." "$LINENO" 5
+diff --git a/configure.ac b/configure.ac
+index 9c0f8ff..7ba9a8e 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -1642,6 +1642,9 @@ if test "x${enable_unit_tests}" = "xyes"; then
+ 	  [AC_MSG_ERROR([--enable-unit-tests was given, but the CMocka unit-test library was not found by pkg-config. Install CMocka (e.g. libcmocka-dev / sysutils/cmocka / mingw-w64-cmocka) or configure without --enable-unit-tests.])])
+ fi
+ AM_CONDITIONAL([ENABLE_UNIT_TESTS], [test "x${enable_unit_tests}" = "xyes"])
++dnl Some unit tests call functions hidden by the shared library's export list.
++AM_CONDITIONAL([NEED_TEST_ARCHIVE],
++  [test "x${enable_unit_tests}" = "xyes" && test "x${enable_static}" = "xno"])
+ dnl The RTP sender's unit test compiles frontend/rtp.c in and opens loopback
+ dnl sockets, so it exists only where those calls do - the same answer that
+ dnl decides whether mp3rtp can be built at all.
+diff --git a/doc/maintainer-build-matrix.md b/doc/maintainer-build-matrix.md
+index 36afc5d..c44c3c1 100644
+--- a/doc/maintainer-build-matrix.md
++++ b/doc/maintainer-build-matrix.md
+@@ -33,6 +33,7 @@ often.
+ | `sndfile`    | `--enable-dynamic-frontends --with-fileio=sndfile`| file I/O via libsndfile              |
+ | `noanalyzer` | `--enable-dynamic-frontends --disable-analyzer-hooks` | analyzer hooks off (NOANALYSIS)  |
+ | `static`     | `--disable-shared --enable-static`                | static-only, no dynamic frontends    |
++| `shared`     | `--disable-static`                                | shared library only, private archive for internal tests |
+ | `libonly`    | `--disable-frontend`                              | library only, no frontends           |
+ | `staticfe`   | `--disable-dynamic-frontends`                     | frontends linked statically (not the default) |
+ | `nohardening`| `--enable-dynamic-frontends --disable-hardening`  | security hardening off               |
+diff --git a/libmp3lame/Makefile.am b/libmp3lame/Makefile.am
+index 9b97c02..946333c 100644
+--- a/libmp3lame/Makefile.am
++++ b/libmp3lame/Makefile.am
+@@ -71,6 +71,14 @@ libmp3lame_la_SOURCES = \
+ 	version.c \
+ 	mpglib_interface.c
+ 
++# The internal tests need an archive even for --disable-static. Reuse
++# the same objects and dependencies as the installed shared library.
++if NEED_TEST_ARCHIVE
++check_LTLIBRARIES = libmp3lame-test.la
++libmp3lame_test_la_SOURCES = $(libmp3lame_la_SOURCES)
++libmp3lame_test_la_LIBADD = $(libmp3lame_la_LIBADD)
++endif
++
+ noinst_HEADERS= \
+ 	VbrTag.h \
+ 	VbrTagCrc.h \
+diff --git a/libmp3lame/Makefile.in b/libmp3lame/Makefile.in
+index fd34c0f..9fcbc8d 100644
+--- a/libmp3lame/Makefile.in
++++ b/libmp3lame/Makefile.in
+@@ -492,6 +492,12 @@ libmp3lame_la_SOURCES = \
+ 	version.c \
+ 	mpglib_interface.c
+ 
++# The internal tests need an archive even for --disable-static. Reuse
++# the same objects and dependencies as the installed shared library.
++@NEED_TEST_ARCHIVE_TRUE@check_LTLIBRARIES = libmp3lame-test.la
++@NEED_TEST_ARCHIVE_TRUE@libmp3lame_test_la_SOURCES = $(libmp3lame_la_SOURCES)
++@NEED_TEST_ARCHIVE_TRUE@libmp3lame_test_la_LIBADD = $(libmp3lame_la_LIBADD)
++
+ noinst_HEADERS = \
+ 	VbrTag.h \
+ 	VbrTagCrc.h \
+@@ -606,6 +612,7 @@ uninstall-libLTLIBRARIES:
+ 	done
+ 
+ clean-libLTLIBRARIES:
++	-$(am__rm_f) $(check_LTLIBRARIES)
+ 	-$(am__rm_f) $(lib_LTLIBRARIES)
+ 	@list='$(lib_LTLIBRARIES)'; \
+ 	locs=`for p in $$list; do echo $$p; done | \
+@@ -617,6 +624,9 @@ clean-libLTLIBRARIES:
+ libmp3lame.la: $(libmp3lame_la_OBJECTS) $(libmp3lame_la_DEPENDENCIES) $(EXTRA_libmp3lame_la_DEPENDENCIES) 
+ 	$(AM_JOBSERVER)$(AM_V_CCLD)$(libmp3lame_la_LINK) -rpath $(libdir) $(libmp3lame_la_OBJECTS) $(libmp3lame_la_LIBADD) $(LIBS)
+ 
++libmp3lame-test.la: $(libmp3lame_la_OBJECTS) $(libmp3lame_la_DEPENDENCIES)
++	$(AM_JOBSERVER)$(AM_V_CCLD)$(LINK) $(libmp3lame_la_OBJECTS) $(libmp3lame_test_la_LIBADD) $(LIBS)
++
+ mostlyclean-compile:
+ 	-rm -f *.$(OBJEXT)
+ 
+@@ -913,7 +923,7 @@ print-distfiles-am:
+ 	    echo "$(am__distfiles_prefix)$$subdir" >> "$(am__distfiles_out)"; \
+ 	  fi; \
+ 	done
+-check-am: all-am
++check-am: all-am $(check_LTLIBRARIES)
+ check: $(BUILT_SOURCES)
+ 	$(MAKE) $(AM_MAKEFLAGS) check-recursive
+ all-am: Makefile $(LTLIBRARIES) $(DATA) $(HEADERS)
+diff --git a/maintainer/gen-build-matrix.sh b/maintainer/gen-build-matrix.sh
+index 8406bc9..1f09039 100755
+--- a/maintainer/gen-build-matrix.sh
++++ b/maintainer/gen-build-matrix.sh
+@@ -305,6 +305,7 @@ fi
+ # sndfile     flip file I/O to libsndfile instead of the builtin reader
+ # noanalyzer  flip the analyzer hooks off (NOANALYSIS)
+ # static      flip to a static-only build (no shared lib, no dyn frontends)
++# shared      omit the installed static archive, including under make check
+ # libonly     flip the frontends off, library only
+ # staticfe    flip the (default-on) dynamic frontends off (static frontends)
+ # nohardening flip the (default-on) security hardening off
+@@ -339,6 +340,7 @@ nodecstrict|--enable-dynamic-frontends --disable-decoder --enable-maintainer-mod
+ sndfile|--enable-dynamic-frontends --with-fileio=sndfile
+ noanalyzer|--enable-dynamic-frontends --disable-analyzer-hooks
+ static|--disable-shared --enable-static
++shared|--disable-static
+ libonly|--disable-frontend
+ staticfe|--disable-dynamic-frontends
+ nohardening|--enable-dynamic-frontends --disable-hardening
+diff --git a/test/unit/Makefile.am b/test/unit/Makefile.am
+index dc55d75..634bc30 100644
+--- a/test/unit/Makefile.am
++++ b/test/unit/Makefile.am
+@@ -241,6 +241,13 @@ test_id3tag_LDADD = $(CMOCKA_LIBS) \
+ 	$(top_builddir)/libmp3lame/libmp3lame.la \
+ 	-lm
+ 
++# Tests that call private functions use the normal archive whenever it exists.
++if NEED_TEST_ARCHIVE
++internal_lame = $(top_builddir)/libmp3lame/libmp3lame-test.la
++else
++internal_lame = $(top_builddir)/libmp3lame/libmp3lame.la
++endif
++
+ # The allocation test compiles id3tag.c in, with a calloc() that fails on
+ # request, and takes the rest of the library from the static archive: id3tag.c
+ # calls internal functions that the shared library does not export.
+@@ -251,7 +258,7 @@ test_id3tag_alloc_CPPFLAGS = $(AM_CPPFLAGS) $(CMOCKA_CFLAGS) \
+ 	-I$(top_builddir)
+ test_id3tag_alloc_LDFLAGS = -static
+ test_id3tag_alloc_LDADD = $(CMOCKA_LIBS) \
+-	$(top_builddir)/libmp3lame/libmp3lame.la \
++	$(internal_lame) \
+ 	-lm
+ 
+ # The decoder start test compiles lame.c in, with a hip_decode_init() that
+@@ -264,7 +271,7 @@ test_decoder_init_fail_CPPFLAGS = $(AM_CPPFLAGS) $(CMOCKA_CFLAGS) \
+ 	-I$(top_builddir)
+ test_decoder_init_fail_LDFLAGS = -static
+ test_decoder_init_fail_LDADD = $(CMOCKA_LIBS) \
+-	$(top_builddir)/libmp3lame/libmp3lame.la \
++	$(internal_lame) \
+ 	-lm
+ 
+ # The reservoir test changes an encoder's internal state, so it reads the
+@@ -384,7 +391,7 @@ test_resample_decision_CPPFLAGS = $(AM_CPPFLAGS) $(CMOCKA_CFLAGS) \
+ 	-I$(top_builddir)
+ test_resample_decision_LDFLAGS = -static
+ test_resample_decision_LDADD = $(CMOCKA_LIBS) \
+-	$(top_builddir)/libmp3lame/libmp3lame.la \
++	$(internal_lame) \
+ 	-lm
+ 
+ # The ReplayGain analysis is internal as well: the static archive again.
+@@ -395,7 +402,7 @@ test_gain_analysis_CPPFLAGS = $(AM_CPPFLAGS) $(CMOCKA_CFLAGS) \
+ 	-I$(top_builddir)
+ test_gain_analysis_LDFLAGS = -static
+ test_gain_analysis_LDADD = $(CMOCKA_LIBS) \
+-	$(top_builddir)/libmp3lame/libmp3lame.la \
++	$(internal_lame) \
+ 	-lm
+ 
+ # lame_get_totalframes() is public, so this test links libmp3lame and calls it
+@@ -445,7 +452,7 @@ test_vector_ladder_CPPFLAGS = $(AM_CPPFLAGS) $(CMOCKA_CFLAGS) \
+ 	-I$(top_builddir)
+ test_vector_ladder_LDFLAGS = -static
+ test_vector_ladder_LDADD = $(CMOCKA_LIBS) \
+-	$(top_builddir)/libmp3lame/libmp3lame.la \
++	$(internal_lame) \
+ 	-lm
+ 
+ # The bit allocation from perceptual entropy (on_pe(), bits_in_range()) is
+@@ -457,7 +464,7 @@ test_quantize_pe_CPPFLAGS = $(AM_CPPFLAGS) $(CMOCKA_CFLAGS) \
+ 	-I$(top_builddir)
+ test_quantize_pe_LDFLAGS = -static
+ test_quantize_pe_LDADD = $(CMOCKA_LIBS) \
+-	$(top_builddir)/libmp3lame/libmp3lame.la \
++	$(internal_lame) \
+ 	-lm
+ 
+ # The decoder handle and its analysis hooks are public, so this test links
+@@ -483,7 +490,7 @@ test_huffman_tables_CPPFLAGS = $(AM_CPPFLAGS) $(CMOCKA_CFLAGS) \
+ 	-I$(top_builddir)
+ test_huffman_tables_LDFLAGS = -static
+ test_huffman_tables_LDADD = $(CMOCKA_LIBS) \
+-	$(top_builddir)/libmp3lame/libmp3lame.la \
++	$(internal_lame) \
+ 	-lm
+ 
+ # Exercises the parameter API in set_get.c. The exported getters/setters are
+@@ -591,7 +598,7 @@ test_decode_scale_CPPFLAGS = $(AM_CPPFLAGS) $(CMOCKA_CFLAGS) \
+ 	-I$(top_builddir)
+ test_decode_scale_LDFLAGS = -static
+ test_decode_scale_LDADD = $(CMOCKA_LIBS) \
+-	$(top_builddir)/libmp3lame/libmp3lame.la \
++	$(internal_lame) \
+ 	-lm
+ 
+ # The file-time helpers are external but lametime.c is a frontend translation
+diff --git a/test/unit/Makefile.in b/test/unit/Makefile.in
+index 968c094..f7f2895 100644
+--- a/test/unit/Makefile.in
++++ b/test/unit/Makefile.in
+@@ -416,13 +416,13 @@ am__DEPENDENCIES_1 =
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1)
+ @ENABLE_UNIT_TESTS_TRUE@test_decode_scale_DEPENDENCIES =  \
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame)
+ @ENABLE_UNIT_TESTS_TRUE@test_decoder_api_DEPENDENCIES =  \
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1) \
+ @ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la
+ @ENABLE_UNIT_TESTS_TRUE@test_decoder_init_fail_DEPENDENCIES =  \
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame)
+ @ENABLE_UNIT_TESTS_TRUE@test_encode_api_DEPENDENCIES =  \
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1) \
+ @ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la
+@@ -446,7 +446,7 @@ am__DEPENDENCIES_1 =
+ @ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la
+ @ENABLE_UNIT_TESTS_TRUE@test_gain_analysis_DEPENDENCIES =  \
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame)
+ @ENABLE_UNIT_TESTS_TRUE@test_get_audio_aiff_DEPENDENCIES =  \
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1) \
+ @ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la \
+@@ -469,13 +469,13 @@ am__DEPENDENCIES_1 =
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1)
+ @ENABLE_UNIT_TESTS_TRUE@test_huffman_tables_DEPENDENCIES =  \
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame)
+ @ENABLE_UNIT_TESTS_TRUE@test_id3tag_DEPENDENCIES =  \
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1) \
+ @ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la
+ @ENABLE_UNIT_TESTS_TRUE@test_id3tag_alloc_DEPENDENCIES =  \
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame)
+ @ENABLE_UNIT_TESTS_TRUE@test_lametag_room_DEPENDENCIES =  \
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1) \
+ @ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la
+@@ -501,10 +501,10 @@ am__DEPENDENCIES_1 =
+ @ENABLE_UNIT_TESTS_TRUE@@WITH_XMM_TRUE@	$(am__append_9)
+ @ENABLE_UNIT_TESTS_TRUE@test_quantize_pe_DEPENDENCIES =  \
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame)
+ @ENABLE_UNIT_TESTS_TRUE@test_resample_decision_DEPENDENCIES =  \
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame)
+ @ENABLE_UNIT_TESTS_TRUE@@HAVE_SOCKETS_TRUE@test_rtp_socket_DEPENDENCIES = $(am__DEPENDENCIES_1)
+ @ENABLE_UNIT_TESTS_TRUE@test_sanity_DEPENDENCIES =  \
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1)
+@@ -516,7 +516,7 @@ am__DEPENDENCIES_1 =
+ @ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la
+ @ENABLE_UNIT_TESTS_TRUE@test_vector_ladder_DEPENDENCIES =  \
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame)
+ @ENABLE_UNIT_TESTS_TRUE@test_vector_routines_DEPENDENCIES =  \
+ @ENABLE_UNIT_TESTS_TRUE@	$(am__DEPENDENCIES_1) \
+ @ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la
+@@ -1267,6 +1267,10 @@ SH_LOG_COMPILER = $(SHELL)
+ @ENABLE_UNIT_TESTS_TRUE@	-lm
+ 
+ 
++# Tests that call private functions use the normal archive whenever it exists.
++@ENABLE_UNIT_TESTS_TRUE@@NEED_TEST_ARCHIVE_TRUE@internal_lame = $(top_builddir)/libmp3lame/libmp3lame-test.la
++@ENABLE_UNIT_TESTS_TRUE@@NEED_TEST_ARCHIVE_FALSE@internal_lame = $(top_builddir)/libmp3lame/libmp3lame.la
++
+ # The allocation test compiles id3tag.c in, with a calloc() that fails on
+ # request, and takes the rest of the library from the static archive: id3tag.c
+ # calls internal functions that the shared library does not export.
+@@ -1278,7 +1282,7 @@ SH_LOG_COMPILER = $(SHELL)
+ 
+ @ENABLE_UNIT_TESTS_TRUE@test_id3tag_alloc_LDFLAGS = -static
+ @ENABLE_UNIT_TESTS_TRUE@test_id3tag_alloc_LDADD = $(CMOCKA_LIBS) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la \
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame) \
+ @ENABLE_UNIT_TESTS_TRUE@	-lm
+ 
+ 
+@@ -1293,7 +1297,7 @@ SH_LOG_COMPILER = $(SHELL)
+ 
+ @ENABLE_UNIT_TESTS_TRUE@test_decoder_init_fail_LDFLAGS = -static
+ @ENABLE_UNIT_TESTS_TRUE@test_decoder_init_fail_LDADD = $(CMOCKA_LIBS) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la \
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame) \
+ @ENABLE_UNIT_TESTS_TRUE@	-lm
+ 
+ 
+@@ -1433,7 +1437,7 @@ SH_LOG_COMPILER = $(SHELL)
+ 
+ @ENABLE_UNIT_TESTS_TRUE@test_resample_decision_LDFLAGS = -static
+ @ENABLE_UNIT_TESTS_TRUE@test_resample_decision_LDADD = $(CMOCKA_LIBS) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la \
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame) \
+ @ENABLE_UNIT_TESTS_TRUE@	-lm
+ 
+ 
+@@ -1446,7 +1450,7 @@ SH_LOG_COMPILER = $(SHELL)
+ 
+ @ENABLE_UNIT_TESTS_TRUE@test_gain_analysis_LDFLAGS = -static
+ @ENABLE_UNIT_TESTS_TRUE@test_gain_analysis_LDADD = $(CMOCKA_LIBS) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la \
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame) \
+ @ENABLE_UNIT_TESTS_TRUE@	-lm
+ 
+ 
+@@ -1504,7 +1508,7 @@ SH_LOG_COMPILER = $(SHELL)
+ 
+ @ENABLE_UNIT_TESTS_TRUE@test_vector_ladder_LDFLAGS = -static
+ @ENABLE_UNIT_TESTS_TRUE@test_vector_ladder_LDADD = $(CMOCKA_LIBS) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la \
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame) \
+ @ENABLE_UNIT_TESTS_TRUE@	-lm
+ 
+ 
+@@ -1518,7 +1522,7 @@ SH_LOG_COMPILER = $(SHELL)
+ 
+ @ENABLE_UNIT_TESTS_TRUE@test_quantize_pe_LDFLAGS = -static
+ @ENABLE_UNIT_TESTS_TRUE@test_quantize_pe_LDADD = $(CMOCKA_LIBS) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la \
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame) \
+ @ENABLE_UNIT_TESTS_TRUE@	-lm
+ 
+ 
+@@ -1548,7 +1552,7 @@ SH_LOG_COMPILER = $(SHELL)
+ 
+ @ENABLE_UNIT_TESTS_TRUE@test_huffman_tables_LDFLAGS = -static
+ @ENABLE_UNIT_TESTS_TRUE@test_huffman_tables_LDADD = $(CMOCKA_LIBS) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la \
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame) \
+ @ENABLE_UNIT_TESTS_TRUE@	-lm
+ 
+ 
+@@ -1649,7 +1653,7 @@ SH_LOG_COMPILER = $(SHELL)
+ 
+ @ENABLE_UNIT_TESTS_TRUE@test_decode_scale_LDFLAGS = -static
+ @ENABLE_UNIT_TESTS_TRUE@test_decode_scale_LDADD = $(CMOCKA_LIBS) \
+-@ENABLE_UNIT_TESTS_TRUE@	$(top_builddir)/libmp3lame/libmp3lame.la \
++@ENABLE_UNIT_TESTS_TRUE@	$(internal_lame) \
+ @ENABLE_UNIT_TESTS_TRUE@	-lm
+ 
+ 

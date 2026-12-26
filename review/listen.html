@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>LAME | Blind listening test</title>
+<style>
+:root { color-scheme: dark; --ink: #eef5f2; --soft: #b5c9c5; --rule: #385451; --mint: #a5f3c9 }
+* { box-sizing: border-box }
+body { margin: 0; background: #0b191c; color: var(--ink); font: 17px/1.55 system-ui, sans-serif }
+main { width: min(710px, 100%); margin: 4vh auto; padding: 24px }
+header, .row { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+header { padding-bottom: 19px; border-bottom: 1px solid var(--rule) }
+small, header, .mono { font: 600 13px/1.5 ui-monospace, monospace; letter-spacing: .045em }
+header strong { color: var(--mint); letter-spacing: .14em }
+h1 { margin: 34px 0 10px; font-size: clamp(2rem, 5vw, 2.8rem); line-height: 1.15; letter-spacing: -.045em }
+p { color: var(--soft); margin: 0 0 18px }
+button { font: inherit; font-weight: 650; border: 1px solid var(--rule); color: var(--ink);
+    background: #173134; border-radius: 12px; cursor: pointer; padding: 14px 8px; flex: 1 }
+button:hover:enabled { border-color: var(--mint) }
+button:focus-visible, input:focus-visible { outline: 3px solid #ffca8a; outline-offset: 4px }
+button:disabled { opacity: .43; cursor: default }
+button[aria-pressed=true] { color: #0b251e; background: var(--mint); border-color: var(--mint) }
+#audio { padding: 21px 0 24px; margin: 28px 0 20px; border-block: 1px solid var(--rule) }
+#choices button { font-size: 32px; font-weight: 550; padding-block: 22px }
+#choices span { display: block; font: 12px/1.6 ui-monospace, monospace; opacity: .82 }
+#play { flex: 0 0 88px; padding: 9px 6px }
+#position { min-width: 40px; flex: 1; cursor: pointer; accent-color: var(--mint) }
+#time { color: var(--soft); white-space: nowrap }
+#heard { padding: 12px 0; margin: 0; font-size: 14px; min-height: 3.3em }
+#outcome { margin-top: 28px }
+#outcome h2 { font-size: 2rem; margin-bottom: 12px; color: var(--mint) }
+footer { margin-top: 25px; color: var(--soft); font-size: 14px }
+#notice { color: #ffca8a }
+@media (max-width: 480px) { main { padding: 16px } .row {gap: 8px} #play {flex-basis: 72px} }
+</style>
+<main>
+  <header><strong>LAME / ABX</strong><span id="counter">Offline listening test</span></header>
+  <h1>Does X match A or B?</h1>
+  <p id="notice">Open a listening test generated with <code>review/listen.py</code>.</p>
+  <section id="panel" hidden>
+    <p>Listen to both versions of the same passage. X is a random copy of one of them. Switch as often as you like before you decide.</p>
+    <small id="track"></small>
+    <div id="audio">
+      <div class="row" id="choices">
+        <button data-key="A" aria-pressed="true">A<span>Version A</span></button>
+        <button data-key="B" aria-pressed="false">B<span>Version B</span></button>
+        <button data-key="X" aria-pressed="false">X<span>Unknown</span></button>
+      </div>
+      <p id="heard" aria-live="polite"></p>
+      <div class="row">
+        <button id="play">Play</button>
+        <input id="position" type="range" min="0" max="1" step=".01" value="0" aria-label="Loop position">
+        <small id="time"></small>
+      </div>
+    </div>
+    <div class="row">
+      <button id="voteA" disabled>X matches A</button>
+      <button id="voteB" disabled>X matches B</button>
+    </div>
+    <footer>Use A, B and X to switch. Space plays or pauses. The passage loops at matched levels. All audio stays in this file.</footer>
+  </section>
+  <section id="outcome" hidden aria-live="polite">
+    <h2 id="score"></h2>
+    <p id="decision"></p>
+    <p id="identity"></p>
+    <button id="again">Start a new test</button>
+  </section>
+</main>
+<script id="clips" type="application/json">{}</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const spec = JSON.parse($('clips').textContent);
+if (spec.clips) run(spec);
+
+function run({track, start, rate, labels, clips}) {
+    const randomBit = () => crypto.getRandomValues(new Uint8Array(1))[0] & 1;
+    const choices = [...document.querySelectorAll('[data-key]')];
+    const duration = atob(clips[0]).length / (8 * rate);
+    const trials = 16;
+    let context, buffers, gains, sources, active, heard, mapping, trial, correct, timer;
+    let playing = false, offset = 0, began = 0, loading = false;
+    $('position').max = duration;
+    $('track').textContent = 'Track ' + String(track).padStart(2, '0') +
+        '  /  ' + start.toFixed(1) + ' s offset  /  ' + (rate / 1000) + ' kHz stereo';
+    $('notice').hidden = true;
+
+    function makeBuffer(encoded) {
+        const raw = atob(encoded);
+        const bytes = Uint8Array.from(raw, ch => ch.charCodeAt(0));
+        const view = new DataView(bytes.buffer);
+        const buffer = context.createBuffer(2, raw.length / 8, rate);
+        for (let ch = 0; ch < 2; ++ch) {
+            const channel = buffer.getChannelData(ch);
+            for (let i = 0; i < channel.length; ++i) {
+                channel[i] = view.getFloat32(i * 8 + ch * 4, true);
+            }
+        }
+        return buffer;
+    }
+
+    function update() {
+        for (const btn of choices) btn.setAttribute('aria-pressed', btn.dataset.key === active);
+        const missing = ['A', 'B', 'X'].filter(k => !heard.has(k));
+        $('heard').textContent = missing.length ? 'Listen to ' + missing.join(', ') +
+            ' before choosing.' : 'Choose the version that matches X.';
+        $('voteA').disabled = $('voteB').disabled = missing.length !== 0;
+        $('play').textContent = playing ? 'Pause' : 'Play';
+        clearTimeout(timer);
+        if (playing) {
+            timer = setTimeout(() => {
+                if (!heard.has(active)) {
+                    heard.add(active);
+                    update();
+                }
+            }, 350);
+        }
+    }
+
+    function current() {
+        return playing ? (offset + Math.max(0, context.currentTime - began)) % duration : offset;
+    }
+
+    function pause() {
+        if (!playing) return;
+        offset = current();
+        playing = false;
+        for (const s of sources) {
+            s.stop();
+            s.disconnect();
+        }
+        for (const node of gains) node.disconnect();
+        update();
+    }
+
+    async function play(key) {
+        if ($('panel').hidden || loading) return;
+        active = key;
+        if (!playing) {
+            loading = true;
+            try {
+                context ??= new AudioContext({sampleRate: rate});
+                await context.resume();
+                buffers ??= clips.map(makeBuffer);
+                gains = buffers.map(() => context.createGain());
+                sources = buffers.map((buf, i) => {
+                    const source = context.createBufferSource();
+                    source.buffer = buf;
+                    source.loop = true;
+                    source.connect(gains[i]).connect(context.destination);
+                    gains[i].gain.value = Number(i === mapping[key]);
+                    return source;
+                });
+                began = context.currentTime + .02;
+                for (const s of sources) s.start(began, offset);
+                playing = true;
+            } catch (error) {
+                $('notice').textContent = 'Audio could not start. ' + error.message;
+                $('notice').hidden = false;
+            } finally {
+                loading = false;
+            }
+        } else {
+            const t = context.currentTime;
+            // Both versions continue at the same position. Their gains sum to one.
+            gains.forEach((node, i) => {
+                const gain = node.gain;
+                const value = gain.value;
+                gain.cancelScheduledValues(t);
+                gain.setValueAtTime(value, t);
+                gain.linearRampToValueAtTime(Number(i === mapping[key]), t + .015);
+            });
+        }
+        update();
+    }
+
+    function beginTrial() {
+        offset = 0;
+        mapping.X = randomBit();
+        active = 'A';
+        heard = new Set();
+        $('counter').textContent = 'Trial ' + (trial + 1) + ' / ' + trials;
+        update();
+    }
+
+    function startTest() {
+        const bit = randomBit();
+        mapping = {A: bit, B: 1 - bit};
+        trial = correct = 0;
+        $('panel').hidden = false;
+        $('outcome').hidden = true;
+        beginTrial();
+    }
+
+    function vote(key) {
+        if (loading || heard.size !== 3 || trial >= trials) return;
+        pause();
+        if (mapping[key] === mapping.X) ++correct;
+        if (++trial < trials) {
+            beginTrial();
+            choices[0].focus({preventScroll: true});
+            return;
+        }
+        $('panel').hidden = true;
+        $('outcome').hidden = false;
+        $('counter').textContent = 'Test complete';
+        $('score').textContent = correct + ' of ' + trials + ' correct';
+        $('decision').textContent = correct >= 12 ?
+            'You reached the 12-answer detection threshold for this passage. The result does not indicate which version you prefer.' :
+            'This run falls below the 12-answer detection threshold. It cannot establish that the versions sound identical.';
+        $('identity').textContent = 'A was ' + labels[mapping.A] + '. B was ' + labels[mapping.B] + '.';
+        $('again').focus({preventScroll: true});
+    }
+
+    function draw() {
+        const now = current();
+        if (document.activeElement !== $('position') || playing) $('position').value = now;
+        $('time').textContent = now.toFixed(1) + ' / ' + duration.toFixed(1) + ' s';
+        requestAnimationFrame(draw);
+    }
+
+    for (const btn of choices) btn.onclick = () => play(btn.dataset.key);
+    $('voteA').onclick = () => vote('A');
+    $('voteB').onclick = () => vote('B');
+    $('again').onclick = startTest;
+    $('position').oninput = () => {
+        const resume = playing;
+        pause();
+        offset = Number($('position').value) % duration;
+        if (resume) play(active);
+    };
+    $('play').onclick = () => playing ? pause() : play(active);
+    document.addEventListener('keydown', e => {
+        if (e.repeat || e.ctrlKey || e.altKey || e.metaKey || $('panel').hidden) return;
+        const key = e.key.toUpperCase();
+        if (['A', 'B', 'X'].includes(key)) {
+            e.preventDefault();
+            play(key);
+        } else if (key === ' ') {
+            e.preventDefault();
+            $('play').click();
+        }
+    });
+    startTest();
+    draw();
+}
+</script>
+</html>

@@ -1,0 +1,3746 @@
+diff --git a/HACKING b/HACKING
+index a1a9970..dc02f33 100644
+--- a/HACKING
++++ b/HACKING
+@@ -7,8 +7,10 @@ TESTING
+ If you make changes, please test.  A fix comes with a test that fails
+ without it.
+ 
+-"make check" builds and runs the unit tests in test/unit.  Most of them
+-are CMocka programs (test_*.c), the others are shell scripts (test_*.sh).
++Install CMocka and run configure with --enable-unit-tests.  Then "make"
++and "make check" build the project and run the tests in test/unit.  Look
++for the test totals.  With the default configure options the unit tests
++are disabled and "make check" can succeed without running any of them.
+ 
+ There is a python script in the test/ directory which will compare two
+ versions of lame using a bunch of CBR and ABR options.  Use it to show
+@@ -19,6 +21,16 @@ the lame/test directory, and run:
+ % cd lame/test
+ % ./lametest.py [-w]  CBRABR.op castanets.wav lame_orig lame_new
+ 
++The comparison fails if an encoder or decoder fails, if it produces no
++output or if there are no tests to run.  Use -m with one encoder to
++generate reference files.  A two-encoder run leaves those files alone.
++
++To test the optional batch converter from the source root, set LAME to
++the built executable.  The recording test also needs FFmpeg, FFprobe
++and local FLAC or Ogg Vorbis recordings under test-media/.
++
++% LAME=./build/frontend/lame python3 -B misc/test_lame_batch.py
++
+ The Windows components (ACM codec, DirectShow filter, Blade encoder DLL)
+ have their tests in test/clients.  maintainer/gen-build-matrix.ps1 builds
+ and runs them, and maintainer/smoke-clients.ps1 checks that the built
+@@ -145,18 +157,8 @@ handled by:
+ 2.  be sure to free the data in freegfc()
+ 
+ 
+-If the data to be malloc'd is large and only used in
+-certain conditions (like resampling), use the following:  
+-this has the disadvantage that it is hard to catch and return error
+-flags all the way back up the call stack.
+-
+-1. Add an initialization variable to the gfc struct: fill_buffer_resample_init
+-2. In the resample routine, there should be some code like this:
+-
+-   if (0==gfc->fill_buffer_resample_init) {
+-       gfc->fill_buffer_resample_init=1;
+-      /* initialization code: malloc() data, etc */
+-   }
+-
+-3. The data should be free'd in the routine freegfc().
+-
++Allocate large optional buffers when they are first needed.  For example,
++fill_buffer_resample() allocates the coefficient table on its first call.
++A null table pointer means initialization is still needed.  Leave it null
++if allocation fails, report the error to the caller and allow a retry.
++Free the table in freegfc().
+diff --git a/configure b/configure
+index 52653a7..d3d5844 100755
+--- a/configure
++++ b/configure
+@@ -16047,7 +16047,7 @@ _LAME_EOF
+ 		if ./libtool --tag=CC --mode=compile ${CC} ${CFLAGS} -c conftest_el.c \
+ 			>&5 2>&1 &&
+ 		   ./libtool --tag=CC --mode=link ${CC} ${CFLAGS} ${LDFLAGS} \
+-			-o libconftest_el.la -rpath /usr/lib \
++			-no-undefined -o libconftest_el.la -rpath /usr/lib \
+ 			-export-symbols conftest_el.sym conftest_el.lo \
+ 			>&5 2>&1; then
+ 			lame_cv_export_list=yes
+diff --git a/configure.ac b/configure.ac
+index 9c0f8ff..848a6a6 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -89,7 +89,7 @@ _LAME_EOF
+ 		if ./libtool --tag=CC --mode=compile ${CC} ${CFLAGS} -c conftest_el.c \
+ 			>&AS_MESSAGE_LOG_FD 2>&1 &&
+ 		   ./libtool --tag=CC --mode=link ${CC} ${CFLAGS} ${LDFLAGS} \
+-			-o libconftest_el.la -rpath /usr/lib \
++			-no-undefined -o libconftest_el.la -rpath /usr/lib \
+ 			-export-symbols conftest_el.sym conftest_el.lo \
+ 			>&AS_MESSAGE_LOG_FD 2>&1; then
+ 			lame_cv_export_list=yes
+diff --git a/doc/doxygen/vector-dispatch.dox b/doc/doxygen/vector-dispatch.dox
+index a1f5604..e5342ae 100644
+--- a/doc/doxygen/vector-dispatch.dox
++++ b/doc/doxygen/vector-dispatch.dox
+@@ -6,15 +6,14 @@
+ LAME has hand-written SIMD versions of its most time-critical quantization
+ loops. At run time, LAME selects them from the instruction sets that the CPU
+ reports. This page describes the tiers, how a dispatch site selects a routine,
+-and four decisions:
++and the reasons for the following choices.
+ 
+ - There is no SSE4.1 or SSE4.2 tier.
+-- @c calc_sfb_noise_x34() has an SSE2 version only.
+-- The AVX-512 tier has the quantization loop, but not the table search.
+-- The ARM tier has one routine. The x86 tiers have seven.
++- @c calc_sfb_noise_x34() uses small tables in AVX2 or AVX-512 registers when the indices fit.
++- AVX-512 handles quantization and some VBR bands. The Huffman search uses at most AVX2.
++- The ARM tier accelerates the escape-table count.
+ 
+-Each decision is based on measurements. The page @ref vector_dispatch_record
+-records them.
++The earlier experiments are in @ref vector_dispatch_record.
+ 
+ @section vector_dispatch_ladder The tiers
+ 
+@@ -52,8 +51,8 @@ to a dispatch site in one of two ways. Only the first way follows
+ @c vector_implementation() automatically:
+ 
+ <ul>
+-<li><b>Directly from the instance.</b> The call site of @c quantize_xrpow()
+-passes @c vector_implementation(gfc). When the selector returns a new tier,
++<li><b>Directly from the instance.</b> @c quantize_xrpow() calls
++@c vector_implementation(gfc). When the selector returns a new tier,
+ @c quantize_xrpow() gets it at once.</li>
+ <li><b>Through a function pointer.</b> The table search is not called directly.
+ @c huffman_init() stores one of @c choose_table_c, @c choose_table_sse2,
+@@ -115,57 +114,74 @@ not in general.
+ The ARM routine uses 32-bit lanes and does not narrow the values, so this limit
+ applies to the x86 tiers only.
+ 
+-@section vector_dispatch_no_vbr_avx2 calc_sfb_noise_x34() has SSE2 only
+-
+-@c calc_sfb_noise_x34() estimates the quantization noise of a scalefactor band.
+-Only the VBR code in @c vbrquantize.c calls it. This is the default VBR mode.
+-AVX2 and AVX-512 versions were written and measured.
+-Neither was faster, so neither is in the tree:
+-
+-- Each block of four values needs two table lookups that depend on the data.
+-  A wider vector does not make these lookups faster.
+-- The sum of squares is computed in a fixed order, so that every CPU of an
+-  architecture gives the same bits. A wider vector must keep this order, so it
+-  speeds up only the cheap arithmetic around the lookups.
+-- VBR encodes spend most of their time in the psychoacoustic model, not in
+-  this routine.
+-
+-The details and the numbers are in @ref vector_dispatch_record_vbr_avx2 and
+-@ref vector_dispatch_record_experiment.
++@section vector_dispatch_huffman Huffman region searches
++
++On the AVX2 tier, @c ix_max_avx2() covers the end of a region with the last
++complete block of sixteen magnitudes. The forward scan can overlap this
++block because seeing a magnitude twice leaves the maximum unchanged.
++The two 32-bit accumulators narrow to 16 bits only for the final reduction.
++
++@c count1_avx2() first removes pairs of trailing zeros. It then reads
++groups of eight magnitudes from the end of the remaining region. If all
++eight are binary, they index the costs of two consecutive quadruples for
++both tables 32 and 33. The encoder builds the 256 entries from the original
++code lengths in @c huffman_init(). The scalar loop handles the last complete
++quadruple and the boundary with larger magnitudes. Unlike the maximum,
++the length calculation counts each value exactly once.
++
++@section vector_dispatch_no_vbr_avx2 VBR scalefactor-band noise
++
++@c calc_sfb_noise_x34() sums squared quantization errors. The general
++vector implementation uses SSE2. For a band of at least eight lines, the
++search also knows how much the quantizer scale has decreased since the
++first legal step. The scaled peak starts at or below @c IXMAX_VAL and
++each additional step multiplies it by 2<sup>&minus;3/16</sup>.
++
++- After 43 steps the peak is below 31. The AVX-512 implementation can keep
++  all 32 possible adjustments and reconstruction values in registers.
++- After 55 steps the peak is below 7. The AVX2 implementation needs eight
++  entries. The adjustment is less than one in both cases.
++
++The extra lanes hold table entries. All three routines reduce each group of
++four errors in the same order, then add it to the running sum. The earlier
++gather experiments in @ref vector_dispatch_record_vbr_avx2 and
++@ref vector_dispatch_record_experiment used different algorithms.
++
++The short tables and the grouped resampling loop target GCC and Clang
++builds using baseline x86-64 SSE arithmetic. A build targeting AVX throughout
++can contract or reassociate operations differently and keeps its original
++floating-point loops. The runtime selector still controls each optimization.
++@c --vector @c none also disables grouped resampling.
+ 
+ @section vector_dispatch_avx512 The AVX-512 tier
+ 
+-The AVX-512 tier has one routine: the quantization loop
+-@c quantize_lines_xrpow(). Only @c count_bits() calls it, and only
+-@c quantize.c calls @c count_bits(). So CBR, ABR and the old VBR mode
+-(@c --vbr-old) use the AVX-512 tier. The default VBR mode does not use it.
++CBR, ABR and the old VBR mode (@c --vbr-old) reach the AVX-512 quantizer
++@c quantize_lines_xrpow() through @c count_bits(). The default VBR search
++uses the register lookups described in @ref vector_dispatch_no_vbr_avx2.
++
++When all the indices in a full block fit, the AVX2 and AVX-512 loops use a
++register permutation to look up the same @c adj43[] values. AVX2 can select
++from eight values, AVX-512 from 32. Any larger index makes the whole block
++use the original gather. The tails are unchanged.
+ 
+-Measured on three CPUs, the tier gives about 6.5% at 320&nbsp;kbit/s on Ice
+-Lake, nothing on Zen 5, and costs about 1% on Zen 4. It is enabled on all of
++Before this lookup change the AVX-512 tier gave about 6.5% at 320&nbsp;kbit/s on Ice
++Lake, nothing on Zen 5, and cost about 1% on Zen 4. It is enabled on all of
+ them. The dispatch tests only what the CPU can run. It never tests the vendor
+ or the model, so the selected routine always follows from the instruction sets
+ alone.
+ 
+-The tier has no table search and no @c calc_sfb_noise_x34(). Both were written
+-and measured, and then removed:
+-
+-- The AVX-512 @c calc_sfb_noise_x34() did not give the same result as the SSE2
+-  version, and it was 6.6% slower at @c -V2 on Ice Lake.
+-- The AVX-512 table search was faster on Intel at @c -b @c 320 and slower on
+-  Zen 4. No setting enables it correctly for every CPU. VBR also uses the table
+-  search, so enabling it for one mode only would need a mode test in the
+-  dispatch.
++The AVX-512 table search measured faster on Intel at @c -b @c 320 and
++slower on Zen 4. The AVX-512 tier therefore shares the AVX2 Huffman search.
+ 
+ The numbers are in @ref vector_dispatch_record_avx512 and
+ @ref vector_dispatch_record_experiment.
+ 
+ @section vector_dispatch_arm The ARM tier
+ 
+-The x86 tiers have seven hand-written routines. The ARM tier has one:
+-@c count_bit_esc_neon(), the counting loop for the escape tables. It gives
++The ARM tier uses @c count_bit_esc_neon() for the escape tables. It gives
+ about 3.5% on a 320&nbsp;kbit/s encode and about 1% on VBR.
+ 
+-Each of the seven x86 routines was checked for ARM:
++The original comparison covered seven x86 routines.
+ 
+ - For three of them, clang already produces equivalent vector code from the
+   plain C on AArch64, so no NEON version was written.
+@@ -177,19 +193,16 @@ The details are in @ref vector_dispatch_record_arm.
+ 
+ @section vector_dispatch_gaps Why each routine is missing
+ 
+-The tiers miss routines for four different reasons:
++Three decisions account for the remaining gaps.
+ 
+ - <b>SSE4.1 and SSE4.2:</b> no version was written, because the instructions
+   give nothing over SSE2 for this data.
+-- <b>AVX-512 @c calc_sfb_noise_x34():</b> written twice and measured. It lost
+-  both times.
+ - <b>AVX-512 table search:</b> written and measured. The result depends on the
+   vendor, so no setting is correct for every CPU.
+ - <b>Most ARM routines:</b> the compiler already produces vector code that is
+   as fast or faster.
+ 
+-Only the first reason is a lack of measurement. The other three are measured
+-results. The code is gone, and @ref vector_dispatch_record keeps the results.
++The supporting measurements are in @ref vector_dispatch_record.
+ */
+ 
+ /**
+@@ -451,8 +464,8 @@ correctly.
+ 
+ @section vector_dispatch_record_arm The ARM routines
+ 
+-Each of the seven x86 routines was checked: does a hand-written NEON version
+-beat the code that the compiler already produces on AArch64?
++The original comparison checked seven x86 routines for opportunities to
++improve on the code generated by the compiler for AArch64.
+ 
+ - Three routines needed no NEON version. clang produces equivalent vector code
+   from the plain C. This includes a 32-bit signed maximum. AArch64 has this
+diff --git a/doc/maintainer-abi.md b/doc/maintainer-abi.md
+index b67cd89..107cd3f 100644
+--- a/doc/maintainer-abi.md
++++ b/doc/maintainer-abi.md
+@@ -28,6 +28,12 @@ document the ABI, they define it. A symbol that is removed from a list can no
+ longer be called. A symbol that is added to one file and not to the other is
+ exported on one platform only.
+ 
++The MSVC build uses `lame.def` directly. MinGW builds using libtool read
++`libmp3lame.sym` and generate their own definition file. The configure
++probe for `-export-symbols` needs the same `-no-undefined` flag as the
++library link. Without it libtool can reject the probe on Windows and
++the linker can then export private functions as well.
++
+ ## The three checks
+ 
+ The three checks run in one pass. Each check looks deeper than the one before,
+@@ -75,6 +81,10 @@ on Mach-O, and `dumpbin /exports` or `objdump -p` on a DLL. Names that the
+ linker generates (`_init`, `_end`, `DllMain`, ...) are not part of the
+ interface, so the check removes them before the comparison.
+ 
++For a cross-built DLL you can run the check on the build host. Both GNU
++and LLVM `objdump` can read the export names. Check that the exports
++line says `PASS` and reports the expected number of names.
++
+ This check finds what the first check cannot see: the list and the library
+ differ because a function was renamed, made static, or compiled out by a
+ configure option.
+diff --git a/libmp3lame/bitstream.c b/libmp3lame/bitstream.c
+index 335baae..89769ad 100644
+--- a/libmp3lame/bitstream.c
++++ b/libmp3lame/bitstream.c
+@@ -472,9 +472,82 @@ encodeSideInfo2(lame_internal_flags * gfc, int bitsPerFrame)
+ }
+ 
+ 
++/* The longest pair, including signs and escape bits, takes 36 bits.
++ * With fewer than 24 bits left over, the next pair always fits. */
++enum { HUFFMAN_WORD_BITS = 24, HUFFMAN_PAIR_BITS = 36 };
++typedef struct {
++    uint64_t bits;
++    int count;
++} HuffmanBuffer;
++
++/**
++ * @internal
++ * @brief Write three bytes, keeping the current bit offset.
++ * @param gfc The encoder.
++ * @param word The next 24 payload bits, most significant bit first.
++ */
++inline static void
++put_huffman_word(lame_internal_flags *gfc, unsigned int word)
++{
++    EncStateVar_t const *const esv = &gfc->sv_enc;
++    Bit_stream_struc *const bs = &gfc->bs;
++    int const index = bs->buf_byte_idx;
++
++    /* Even several headers can be due within these three bytes. */
++    if (esv->header[esv->w_ptr].write_timing < bs->totbit + HUFFMAN_WORD_BITS) {
++        putbits2(gfc, (int)word, HUFFMAN_WORD_BITS);
++        return;
++    }
++
++    assert(index + 3 < BUFFER_SIZE);
++    word <<= bs->buf_bit_idx;
++    if (bs->buf_bit_idx != 0)
++        bs->buf[index] |= (unsigned char)(word >> 24);
++    bs->buf[index + 1] = (unsigned char)(word >> 16);
++    bs->buf[index + 2] = (unsigned char)(word >> 8);
++    bs->buf[index + 3] = (unsigned char)word;
++    bs->buf_byte_idx += 3;
++    bs->totbit += HUFFMAN_WORD_BITS;
++}
++
++/**
++ * @internal
++ * @brief Append one pair or quadruple and send all complete words.
++ * @param gfc The encoder.
++ * @param buffer The bits pending in this region, right aligned.
++ * @param code Huffman code including any escape and sign bits.
++ * @param length Number of bits in the code.
++ */
++inline static void
++add_huffman_bits(lame_internal_flags *gfc, HuffmanBuffer *buffer, uint64_t code, int length)
++{
++    assert(0 <= length && length <= HUFFMAN_PAIR_BITS);
++    buffer->bits = (buffer->bits << length) | code;
++    buffer->count += length;
++    while (buffer->count >= HUFFMAN_WORD_BITS) {
++        buffer->count -= HUFFMAN_WORD_BITS;
++        put_huffman_word(gfc, (unsigned int)(buffer->bits >> buffer->count) & 0xffffffu);
++    }
++}
++
++/**
++ * @internal
++ * @brief Finish a region without padding its last word.
++ * @param gfc The encoder.
++ * @param buffer The bits left at the end of this region.
++ */
++inline static void
++flush_huffman_bits(lame_internal_flags *gfc, HuffmanBuffer const *buffer)
++{
++    if (buffer->count)
++        putbits2(gfc, (int)(buffer->bits & ((1u << buffer->count) - 1)), buffer->count);
++}
++
++
+ inline static int
+ huffman_coder_count1(lame_internal_flags * gfc, gr_info const *gi)
+ {
++    HuffmanBuffer buffer = { 0, 0 };
+     /* Write count1 area */
+     struct huffcodetab const *const h = &ht[gi->huffman.count1table_select + 32];
+     int     i, bits = 0;
+@@ -484,49 +557,21 @@ huffman_coder_count1(lame_internal_flags * gfc, gr_info const *gi)
+     assert(gi->huffman.count1table_select < 2);
+ 
+     for (i = (gi->huffman.count1 - gi->huffman.big_values) / 4; i > 0; --i) {
+-        int     huffbits = 0;
+-        int     p = 0, v;
+-
+-        v = ix[0];
+-        if (v) {
+-            p += 8;
+-            if (xr[0] < 0.0f)
+-                huffbits++;
+-            assert(v <= 1);
+-        }
++        int const p = 8 * ix[0] + 4 * ix[1] + 2 * ix[2] + ix[3];
++        unsigned int huffbits;
+ 
+-        v = ix[1];
+-        if (v) {
+-            p += 4;
+-            huffbits *= 2;
+-            if (xr[1] < 0.0f)
+-                huffbits++;
+-            assert(v <= 1);
+-        }
+-
+-        v = ix[2];
+-        if (v) {
+-            p += 2;
+-            huffbits *= 2;
+-            if (xr[2] < 0.0f)
+-                huffbits++;
+-            assert(v <= 1);
+-        }
+-
+-        v = ix[3];
+-        if (v) {
+-            p++;
+-            huffbits *= 2;
+-            if (xr[3] < 0.0f)
+-                huffbits++;
+-            assert(v <= 1);
+-        }
++        assert((unsigned int)(ix[0] | ix[1] | ix[2] | ix[3]) <= 1u);
++        huffbits = ix[0] & (xr[0] < 0.0f);
++        huffbits = (huffbits << ix[1]) | (ix[1] & (xr[1] < 0.0f));
++        huffbits = (huffbits << ix[2]) | (ix[2] & (xr[2] < 0.0f));
++        huffbits = (huffbits << ix[3]) | (ix[3] & (xr[3] < 0.0f));
+ 
+         ix += 4;
+         xr += 4;
+-        putbits2(gfc, huffbits + h->table[p], h->hlen[p]);
++        add_huffman_bits(gfc, &buffer, huffbits + h->table[p], h->hlen[p]);
+         bits += h->hlen[p];
+     }
++    flush_huffman_bits(gfc, &buffer);
+     return bits;
+ }
+ 
+@@ -541,7 +586,8 @@ Huffmancode(lame_internal_flags * const gfc, const unsigned int table_select,
+ {
+     const unsigned int tableindex = resolve_huffman_table(table_select);
+     struct huffcodetab const *const h = &ht[tableindex];
+-    unsigned int const linbits = h->xlen;
++    int const linbits = (int)h->xlen;
++    HuffmanBuffer buffer = { 0, 0 };
+     int     i, bits = 0;
+ 
+     assert(tableindex < 32u);
+@@ -549,21 +595,19 @@ Huffmancode(lame_internal_flags * const gfc, const unsigned int table_select,
+         return bits;
+ 
+     for (i = start; i < end; i += 2) {
+-        int16_t  cbits = 0;
+-        uint16_t xbits = 0;
++        int xbits = 0;
+         unsigned int xlen = h->xlen;
+-        unsigned int ext = 0;
++        unsigned int ext;
+         unsigned int x1 = gi->quant.l3_enc[i];
+         unsigned int x2 = gi->quant.l3_enc[i + 1];
+ 
+         assert(gi->quant.l3_enc[i] >= 0);
+         assert(gi->quant.l3_enc[i+1] >= 0);
+ 
+-        if (x1 != 0u) {
+-            if (gi->granule.xr[i] < 0.0f)
+-                ext++;
+-            cbits--;
+-        }
++        /* Sign bits follow the escape bits of each nonzero magnitude. */
++        int const sign1 = x1 != 0u;
++        int const sign2 = x2 != 0u;
++        ext = sign1 & (gi->granule.xr[i] < 0.0f);
+ 
+         if (tableindex > 15u) {
+             /* use ESC-words */
+@@ -586,26 +630,18 @@ Huffmancode(lame_internal_flags * const gfc, const unsigned int table_select,
+             xlen = 16;
+         }
+ 
+-        if (x2 != 0u) {
+-            ext <<= 1;
+-            if (gi->granule.xr[i + 1] < 0.0f)
+-                ext++;
+-            cbits--;
+-        }
+-
++        ext = (ext << sign2) | (sign2 & (gi->granule.xr[i + 1] < 0.0f));
+         assert((x1 | x2) < 16u);
+ 
+-        x1 = x1 * xlen + x2;
+-        xbits -= cbits;
+-        cbits += h->hlen[x1];
+-
+-        assert(cbits <= MAX_LENGTH);
+-        assert(xbits <= MAX_LENGTH);
+-
+-        putbits2(gfc, h->table[x1], cbits);
+-        putbits2(gfc, (int)ext, xbits);
+-        bits += cbits + xbits;
++        /* hlen includes the signs. Only the escape bits add to that length. */
++        unsigned int const index = x1 * xlen + x2;
++        int const length = h->hlen[index] + xbits;
++        xbits += sign1 + sign2;
++        assert(xbits < MAX_LENGTH);
++        add_huffman_bits(gfc, &buffer, ((uint64_t)h->table[index] << xbits) | ext, length);
++        bits += length;
+     }
++    flush_huffman_bits(gfc, &buffer);
+     return bits;
+ }
+ 
+diff --git a/libmp3lame/psymodel.c b/libmp3lame/psymodel.c
+index 434d8df..5968c48 100644
+--- a/libmp3lame/psymodel.c
++++ b/libmp3lame/psymodel.c
+@@ -297,6 +297,34 @@ init_mask_add_max_values(void)
+ 
+ 
+ /* addition of simultaneous masking   Naoki Shibata 2000/7 */
++#ifdef USE_FAST_LOG
++/**
++ * @internal
++ * @brief Cache integer levels for entire segments of the fast logarithm.
++ * @param gd Psychoacoustic constants for this encoder.
++ */
++static void
++init_mask_add(PsyConst_t *gd)
++{
++    /* fast_log2 interpolates linearly between adjacent table entries.
++     * Its extrema on each segment are at the endpoints, up to rounding.
++     * Leave more than a dozen ulps at level 9 for the interpolation and
++     * scaling. Near a level boundary, keep the original calculation. */
++    double const margin = 128 * FLT_EPSILON;
++    double lo = 0;
++    for (unsigned int i = 0; i < dimension_of(gd->mask_add); ++i) {
++        FLOAT const t = (FLOAT)(i + 1) / LOG2_SIZE;
++        FLOAT const end = i < LOG2_SIZE ? 1 + t : 2 * t;
++        double const hi = FAST_LOG10_X(end, 16.0f);
++        int const level = (int)lo;
++        gd->mask_add[i] = UINT8_MAX;
++        if (level <= I1LIMIT && (i == 0 || lo > level + margin) && hi < level + 1 - margin)
++            gd->mask_add[i] = (uint8_t)level;
++        lo = hi;
++    }
++}
++#endif
++
+ /**
+  * \brief Combine two masking contributions.
+  *
+@@ -310,7 +338,7 @@ init_mask_add_max_values(void)
+  * Naoki Shibata, 2000.
+  */
+ inline static FLOAT
+-vbrpsy_mask_add(FLOAT m1, FLOAT m2, int b, int delta)
++vbrpsy_mask_add(PsyConst_t const *gd, FLOAT m1, FLOAT m2, int b, int delta)
+ {
+     static const FLOAT table2[] = {
+         1.33352 * 1.33352, 1.35879 * 1.35879, 1.38454 * 1.38454, 1.39497 * 1.39497,
+@@ -319,43 +347,24 @@ vbrpsy_mask_add(FLOAT m1, FLOAT m2, int b, int delta)
+         1
+     };
+ 
+-    FLOAT   ratio;
++    FLOAT const high = Max(m1, m2);
++    FLOAT const low = Min(m1, m2);
++    FLOAT ratio;
+ 
+-    if (m1 < 0) {
+-        m1 = 0;
+-    }
+-    if (m2 < 0) {
+-        m2 = 0;
+-    }
+-    if (m1 <= 0) {
+-        return m2;
+-    }
+-    if (m2 <= 0) {
+-        return m1;
+-    }
+-    if (m2 > m1) {
+-        ratio = m2 / m1;
+-    }
+-    else {
+-        ratio = m1 / m2;
+-    }
++    if (low <= 0)
++        return Max(high, 0.0f);
++    ratio = high / low;
+     if (abs(b) <= delta) {       /* approximately, 1 bark = 3 partitions */
+         /* originally 'if(i > 8)' */
+         if (ratio >= ma_max_i1) {
+             return m1 + m2;
+         }
+         else {
+-            int     i = (int) (FAST_LOG10_X(ratio, 16.0f));
++            int const i = mask_add_index(gd, ratio);
+             return (m1 + m2) * table2[i];
+         }
+     }
+-    if (ratio < ma_max_i2) {
+-        return m1 + m2;
+-    }
+-    if (m1 < m2) {
+-        m1 = m2;
+-    }
+-    return m1;
++    return ratio < ma_max_i2 ? m1 + m2 : high;
+ }
+ 
+ 
+@@ -1200,7 +1209,7 @@ vbrpsy_compute_masking_s(lame_internal_flags * gfc, const FLOAT(*fftenergy_s)[HB
+             dd += mask_idx_s[kk];
+             dd_n += 1;
+             x = gds->s3[j] * eb[kk] * tab[mask_idx_s[kk]];
+-            ecb = vbrpsy_mask_add(ecb, x, kk - b, delta);
++            ecb = vbrpsy_mask_add(gfc->cd_psy, ecb, x, kk - b, delta);
+             ++j, ++kk;
+         }
+         dd = (1 + 2 * dd) / (2 * dd_n);
+@@ -1272,7 +1281,7 @@ vbrpsy_compute_masking_l(lame_internal_flags * gfc, const FLOAT fftenergy[HBLKSI
+             dd += mask_idx_l[kk];
+             dd_n += 1;
+             x = gdl->s3[k] * eb_l[kk] * tab[mask_idx_l[kk]];
+-            t = vbrpsy_mask_add(ecb, x, kk - b, delta);
++            t = vbrpsy_mask_add(gfc->cd_psy, ecb, x, kk - b, delta);
+             ecb = t;
+             ++k, ++kk;
+         }
+@@ -2184,6 +2193,9 @@ psymodel_init(lame_global_flags const *gfp)
+     if (gd == 0)
+         return -1;
+     gfc->cd_psy = gd;
++#ifdef USE_FAST_LOG
++    init_mask_add(gd);
++#endif
+ 
+     gd->force_short_block_calc = gfp->experimentalZ;
+ 
+diff --git a/libmp3lame/psymodel.h b/libmp3lame/psymodel.h
+index 560fa0b..d20ddba 100644
+--- a/libmp3lame/psymodel.h
++++ b/libmp3lame/psymodel.h
+@@ -40,6 +40,30 @@ void    L3psycho_anal_vbr(lame_internal_flags * gfc,
+ 
+ int     psymodel_init(lame_global_flags const* gfp);
+ 
++/**
++ * @internal
++ * @brief Select the masking level of two nearby partitions.
++ * @param gd Psychoacoustic constants for this encoder.
++ * @param ratio Larger contribution divided by the smaller, in [1, ma_max_i1).
++ * @return Truncated value of 16 times the base-10 logarithm.
++ */
++static inline int
++mask_add_index(PsyConst_t const *gd, FLOAT ratio)
++{
++#ifdef USE_FAST_LOG
++    /* The exponent and leading fraction bits select the fast_log2 segment. */
++    uint32_t bits;
++    memcpy(&bits, &ratio, sizeof(bits));
++    unsigned int const segment = (bits >> (23 - LOG2_SIZE_L2)) - 127u * LOG2_SIZE;
++    int const level = gd->mask_add[segment & (2 * LOG2_SIZE - 1)];
++    if (level != UINT8_MAX)
++        return level;
++#else
++    (void)gd;
++#endif
++    return (int)FAST_LOG10_X(ratio, 16.0f);
++}
++
+ 
+ /**
+  * \brief How far a long-block threshold may rise above the threshold of the
+diff --git a/libmp3lame/quantize.c b/libmp3lame/quantize.c
+index 30783cd..e3a0108 100644
+--- a/libmp3lame/quantize.c
++++ b/libmp3lame/quantize.c
+@@ -696,13 +696,15 @@ quant_compare(const int quant_comp,
+ static inline void
+ amp_band(FLOAT * xr, int width, FLOAT amp, FLOAT * xrpow_max)
+ {
+-    int     l;
+-
+-    for (l = 0; l < width; l++) {
++    /* xr is a working band. The granule peak lives in separate storage,
++     * so only the final maximum needs to be written back. */
++    FLOAT peak = *xrpow_max;
++    for (int l = 0; l < width; ++l) {
+         xr[l] *= amp;
+-        if (xr[l] > *xrpow_max)
+-            *xrpow_max = xr[l];
++        if (xr[l] > peak)
++            peak = xr[l];
+     }
++    *xrpow_max = peak;
+ }
+ 
+ /*************************************************************************
+diff --git a/libmp3lame/takehiro.c b/libmp3lame/takehiro.c
+index 90300f4..af9d3e2 100644
+--- a/libmp3lame/takehiro.c
++++ b/libmp3lame/takehiro.c
+@@ -356,10 +356,11 @@ quantize_lines_xrpow_v(unsigned int l, FLOAT istep, const FLOAT * xr, int *ix,
+  *********************************************************************/
+ 
+ static void
+-quantize_xrpow(const FLOAT * xp, int *pi, FLOAT istep, gr_info const *const cod_info,
+-               calc_noise_data const *prev_noise, vector_impl_t impl)
++quantize_xrpow(lame_internal_flags const *gfc, const FLOAT *xp, int *pi, FLOAT istep,
++               gr_info const *const cod_info, calc_noise_data const *prev_noise)
+ {
+     /* quantize on xr^(3/4) instead of xr */
++    vector_impl_t const impl = vector_implementation(gfc);
+     int     sfb;
+     int     sfbmax;
+     int     j = 0;
+@@ -386,7 +387,30 @@ quantize_xrpow(const FLOAT * xp, int *pi, FLOAT istep, gr_info const *const cod_
+     else
+         sfbmax = SBMAX_l - 1;
+ 
+-    for (sfb = 0; sfb <= sfbmax; sfb++) {
++    /* Without reusable data only the count1 bands of a normal block can
++       take the 0/1 shortcut. Everything before them forms a single run
++       of the ordinary quantizer, regardless of the individual steps. */
++    sfb = 0;
++    if (!prev_data_use) {
++        int const last = cod_info->granule.max_nonzero_coeff;
++        if (prev_noise && prev_noise->sfb_count1 > 0 && cod_info->granule.block_type == NORM_TYPE) {
++            sfb = prev_noise->sfb_count1;
++            assert(sfb <= SBMAX_l);
++            j = gfc->scalefac_band.l[sfb];
++        } else {
++            j = last + 1;
++        }
++        if (j > last) {
++            memset(pi + last, 0, (SAMPLES_PER_GRANULE - last) * sizeof(*pi));
++            quantize_lines_xrpow_v(last + 1, istep, xp, pi, impl);
++            return;
++        }
++        accumulate = j;
++        xp += j;
++        iData += j;
++    }
++
++    for (; sfb <= sfbmax; sfb++) {
+         int     step = -1;
+ 
+         if (prev_data_use || cod_info->granule.block_type == NORM_TYPE) {
+@@ -745,6 +769,28 @@ static const count_fnc count_fncs[] =
+ , &count_bit_noESC_from3
+ };
+ 
++/**
++ * @internal
++ * @brief Find the first table in each escape family with enough extension bits.
++ * @param peak Largest magnitude, between 16 and IXMAX_VAL.
++ * @param first,second The table indices in the two families.
++ */
++static inline void
++escape_tables(unsigned int peak, int *first, int *second)
++{
++    unsigned int const extra = peak - 15u;
++    int a, b;
++    for (b = 24; b < 32; ++b)
++        if (ht[b].linmax >= extra)
++            break;
++    for (a = b - 8; a < 24; ++a)
++        if (ht[a].linmax >= extra)
++            break;
++    *first = a;
++    *second = b;
++}
++
++
+ static int
+ choose_table_x(const int *ix, const int *const end, int *const _s, vector_impl_t impl)
+ {
+@@ -761,18 +807,7 @@ choose_table_x(const int *ix, const int *const end, int *const _s, vector_impl_t
+         *s = LARGE_BITS;
+         return -1;
+     }
+-    max -= 15u;
+-    for (choice2 = 24; choice2 < 32; choice2++) {
+-        if (ht[choice2].linmax >= max) {
+-            break;
+-        }
+-    }
+-
+-    for (choice = choice2 - 8; choice < 24; choice++) {
+-        if (ht[choice].linmax >= max) {
+-            break;
+-        }
+-    }
++    escape_tables(max, &choice, &choice2);
+     return count_bit_ESC(ix, end, choice, choice2, s, impl);
+ }
+ 
+@@ -829,14 +864,21 @@ noquant_count_bits(lame_internal_flags const *const gfc,
+     if (prev_noise)
+         prev_noise->sfb_count1 = 0;
+ 
+-    /* Determine count1 region */
+-    for (; i > 1; i -= 2)
+-        if (ix[i - 1] | ix[i - 2])
+-            break;
+-    gi->huffman.count1 = i;
++    /* Trim zero pairs, then count complete groups of eight binary values. */
++#if defined(HAVE_AVX2_INTRINSICS)
++    if (i >= TABLE_SEARCH_VECTOR_MIN && vector_implementation(gfc) >= VECTOR_IMPL_AVX2) {
++        i = count1_avx2(ix, i, gfc->count1_lengths, &gi->huffman.count1, &a1, &a2);
++    } else
++#endif
++    {
++        for (; i > 1; i -= 2)
++            if (ix[i - 1] | ix[i - 2])
++                break;
++        gi->huffman.count1 = i;
++        a1 = a2 = 0;
++    }
+ 
+-    /* Determines the number of bits to encode the quadruples. */
+-    a1 = a2 = 0;
++    /* Finish at quadruple precision, including a partial vector. */
+     for (; i > 3; i -= 4) {
+         int x4 = ix[i-4];
+         int x3 = ix[i-3];
+@@ -940,8 +982,7 @@ count_bits(lame_internal_flags const *const gfc,
+     if (gi->quant.xrpow_max > w)
+         return LARGE_BITS;
+ 
+-    quantize_xrpow(xr, ix, IPOW20(gi->quant.global_gain), gi, prev_noise,
+-                   vector_implementation(gfc));
++    quantize_xrpow(gfc, xr, ix, IPOW20(gi->quant.global_gain), gi, prev_noise);
+ 
+     if (gfc->sv_qnt.substep_shaping & SUBSTEP_HALF_STEP) {
+         int     sfb, j = 0;
+@@ -976,34 +1017,144 @@ count_bits(lame_internal_flags const *const gfc,
+  */
+ #define REGION_COUNT_SUMS (REGION0_COUNT_LIMIT - 1 + REGION1_COUNT_LIMIT - 1 + 1)
+ 
+-inline static void
+-recalc_divide_init(const lame_internal_flags * const gfc,
+-                   gr_info const *cod_info,
+-                   int const *const ix, int r01_bits[], int r01_div[], int r0_tbl[], int r1_tbl[])
+-{
+-    int     r0, r1, bigv, r0t, r1t, bits;
++/* The bit costs at a scalefactor band boundary. A region contains at
++ * most 288 pairs, and each base length is at most 21 bits. Every sum
++ * fits in 16 bits. The escape extensions are accounted for separately. */
++typedef struct {
++    uint16_t bits[16];
++    int escapes;
++    int peak;
++} HuffmanCost;
+ 
+-    bigv = cod_info->huffman.big_values;
++/* Tables 0 and 4 have no lengths. Use their slots for the two escape
++ * codebooks, whose individual tables differ only in extension width. */
++enum { ESC16 = 0, ESC24 = 4 };
+ 
+-    for (r0 = 0; r0 < REGION_COUNT_SUMS; r0++) {
+-        r01_bits[r0] = LARGE_BITS;
++/**
++ * @internal
++ * @brief Prepare the count1 prices and the 16 base code lengths of each pair.
++ * @param gfc The encoder that owns the lookup tables.
++ */
++static void
++init_huffman_costs(lame_internal_flags *gfc)
++{
++#if defined(HAVE_AVX2_INTRINSICS)
++    if (vector_implementation(gfc) >= VECTOR_IMPL_AVX2) {
++        /* movemask puts the first magnitude in the least significant bit.
++         * The two Huffman tables number each quadruple in the other order. */
++        for (unsigned int key = 0; key < dimension_of(gfc->count1_lengths); ++key) {
++            unsigned int a = 0, b = 0;
++            for (int bit = 0; bit < 4; ++bit) {
++                a = 2 * a + ((key >> bit) & 1);
++                b = 2 * b + ((key >> (bit + 4)) & 1);
++            }
++            int const lo = t32l[a] + t32l[b];
++            int const hi = t33l[a] + t33l[b];
++            gfc->count1_lengths[key] = (uint16_t)(lo + (hi << COUNT1_SHIFT));
++        }
++    }
++#endif
++    for (int slot = 0; slot < 16; ++slot) {
++        int const table = slot == ESC16 ? 16 : slot == ESC24 ? 24 : slot;
++        /* Table 14 contributes search lengths but has no codewords. */
++        int const width = table >= 13 ? 16 : (int)ht[table].xlen;
++        for (int x = 0; x < width; ++x)
++            for (int y = 0; y < width; ++y)
++                gfc->huff_lengths[x][y][slot] = ht[table].hlen[x * width + y];
+     }
++}
+ 
+-    for (r0 = 0; r0 < REGION0_COUNT_LIMIT; r0++) {
+-        int const a1 = gfc->scalefac_band.l[r0 + 1];
+-        int     r0bits;
+-        if (a1 >= bigv)
+-            break;
+-        r0bits = 0;
+-        r0t = gfc->choose_table(ix, ix + a1, &r0bits);
++/**
++ * @internal
++ * @brief Extend the cumulative bit counts by one band or part of a band.
++ * @param gfc The encoder.
++ * @param prev The previous boundary. The next entry receives the result.
++ * @param ix,end Pairs of magnitudes in the band, excluding end.
++ */
++static inline void
++add_band_cost(lame_internal_flags const *gfc, HuffmanCost *prev, int const *ix, int const *end)
++{
++    HuffmanCost next = *prev;
++    next.peak = 0;
++    for (; ix < end; ix += 2) {
++        int const x = Min(ix[0], 15);
++        int const y = Min(ix[1], 15);
++        uint8_t const *const lengths = gfc->huff_lengths[x][y];
++        next.peak = Max(next.peak, Max(ix[0], ix[1]));
++        next.escapes += (x == 15) + (y == 15);
++        for (int t = 0; t < 16; ++t)
++            next.bits[t] += lengths[t];
++    }
++    prev[1] = next;
++}
+ 
+-        for (r1 = 0; r1 < REGION1_COUNT_LIMIT; r1++) {
+-            int const a2 = gfc->scalefac_band.l[r0 + r1 + 2];
+-            if (a2 >= bigv)
+-                break;
++/**
++ * @internal
++ * @brief Select the cheapest table from the difference of two boundary counts.
++ * @param start,end Boundaries of the region.
++ * @param peak Largest magnitude in this region.
++ * @param bits Receives the additional cost of the selected table.
++ * @return The first table with the smallest cost, as in choose_table_x().
++ */
++static inline int
++choose_region_table(HuffmanCost const *start, HuffmanCost const *end, int peak, int *bits)
++{
++    if (peak == 0)
++        return 0;
++    if (peak <= 15) {
++        int const first = huf_tbl_noESC[peak - 1];
++        int const last = first + (peak > 1) + (peak > 3);
++        int best = first;
++        int cost = end->bits[first] - start->bits[first];
++        for (int t = first + 1; t <= last; ++t) {
++            int const other = end->bits[t] - start->bits[t];
++            if (other < cost) {
++                cost = other;
++                best = t;
++            }
++        }
++        *bits += cost;
++        return best;
++    }
++    if (peak > IXMAX_VAL) {
++        *bits = LARGE_BITS;
++        return -1;
++    }
++    int a, b;
++    int const count = end->escapes - start->escapes;
++    escape_tables((unsigned int)peak, &a, &b);
++    int const cost_a = end->bits[ESC16] - start->bits[ESC16] + count * (int)ht[a].xlen;
++    int const cost_b = end->bits[ESC24] - start->bits[ESC24] + count * (int)ht[b].xlen;
++    *bits += Min(cost_a, cost_b);
++    return cost_a <= cost_b ? a : b;
++}
+ 
+-            bits = r0bits;
+-            r1t = gfc->choose_table(ix + a1, ix + a2, &bits);
++/**
++ * @internal
++ * @brief Evaluate the first two regions, growing one band at a time.
++ * @param cost Cumulative counts at all complete band boundaries.
++ * @param bands Number of complete bands strictly before big_values.
++ * @param r01_bits Best cost up to each possible split.
++ * @param r01_div Winning region0_count for each split.
++ * @param r0_tbl,r1_tbl Winning tables for that split.
++ */
++inline static void
++recalc_divide_init(HuffmanCost const *cost, int bands, int r01_bits[], int r01_div[], int r0_tbl[],
++                   int r1_tbl[])
++{
++    int peak0 = 0;
++    for (int r0 = 0; r0 < REGION_COUNT_SUMS; r0++)
++        r01_bits[r0] = LARGE_BITS;
++
++    for (int r0 = 0; r0 < REGION0_COUNT_LIMIT && r0 + 2 <= bands; r0++) {
++        int peak1 = 0, r0bits = 0;
++        peak0 = Max(peak0, cost[r0 + 1].peak);
++        int const r0t = choose_region_table(cost, cost + r0 + 1, peak0, &r0bits);
++        for (int r1 = 0; r1 < REGION1_COUNT_LIMIT && r0 + r1 + 2 <= bands; r1++) {
++            int const at = r0 + r1 + 2;
++            int bits = r0bits;
++            peak1 = Max(peak1, cost[at].peak);
++            int const r1t = choose_region_table(cost + r0 + 1, cost + at, peak1, &bits);
+             if (r01_bits[r0 + r1] > bits) {
+                 r01_bits[r0 + r1] = bits;
+                 r01_div[r0 + r1] = r0;
+@@ -1014,27 +1165,46 @@ recalc_divide_init(const lame_internal_flags * const gfc,
+     }
+ }
+ 
++/**
++ * @internal
++ * @brief Price the last region, including a possible partial final band.
++ * @param gfc The encoder.
++ * @param huffman2 The proposed count1 boundary and costs.
++ * @param gi Granule to update when the proposal saves bits.
++ * @param ix The quantized magnitudes.
++ * @param cost Cumulative costs with one spare entry for the final band.
++ * @param bands Complete bands common to both possible count1 boundaries.
++ * @param r01_bits Best combined cost of the preceding two regions.
++ * @param r01_div Their winning split.
++ * @param r0_tbl,r1_tbl Their winning table indices.
++ */
+ inline static void
+-recalc_divide_sub(const lame_internal_flags * const gfc,
+-                  const gr_huffman * huffman2,
+-                  gr_info * const gi,
+-                  const int *const ix,
+-                  const int r01_bits[], const int r01_div[], const int r0_tbl[], const int r1_tbl[])
++recalc_divide_sub(const lame_internal_flags *gfc, const gr_huffman *huffman2, gr_info *gi,
++                  const int *ix, HuffmanCost *cost, int bands, const int r01_bits[],
++                  const int r01_div[], const int r0_tbl[], const int r1_tbl[])
+ {
+-    int     bits, r2, a2, bigv, r2t;
+-
+-    bigv = huffman2->big_values;
+-
+-    for (r2 = 2; r2 < SBMAX_l + 1; r2++) {
+-        a2 = gfc->scalefac_band.l[r2];
+-        if (a2 >= bigv)
+-            break;
+-
+-        bits = r01_bits[r2 - 2] + huffman2->count1bits;
++    int const bigv = huffman2->big_values;
++    int const last = gfc->scalefac_band.l[bands];
++    int peaks[SBMAX_l];
++    int peak = 0;
++
++    /* Moving the count1 boundary back by two coefficients can shorten
++     * the final band or remove it. Every earlier boundary stays valid. */
++    assert(last <= bigv);
++    if (last < bigv) {
++        add_band_cost(gfc, cost + bands, ix + last, ix + bigv);
++        ++bands;
++    }
++    for (int b = bands; b > 0; --b) {
++        peak = Max(peak, cost[b].peak);
++        peaks[b - 1] = peak;
++    }
++    for (int r2 = 2; r2 < bands; r2++) {
++        int bits = r01_bits[r2 - 2] + huffman2->count1bits;
+         if (gi->huffman.part2_3_length <= bits)
+             break;
+ 
+-        r2t = gfc->choose_table(ix + a2, ix + bigv, &bits);
++        int const r2t = choose_region_table(cost + r2, cost + bands, peaks[r2], &bits);
+         if (gi->huffman.part2_3_length <= bits)
+             continue;
+ 
+@@ -1049,8 +1219,6 @@ recalc_divide_sub(const lame_internal_flags * const gfc,
+ }
+ 
+ 
+-
+-
+ void
+ best_huffman_divide(const lame_internal_flags * const gfc, gr_info * const gi)
+ {
+@@ -1059,6 +1227,8 @@ best_huffman_divide(const lame_internal_flags * const gfc, gr_info * const gi)
+     gr_huffman huffman2;
+     int const *const ix = gi->quant.l3_enc;
+ 
++    HuffmanCost cost[SBMAX_l + 1];
++    int bands = 0;
+     int     r01_bits[REGION_COUNT_SUMS];
+     int     r01_div[REGION_COUNT_SUMS];
+     int     r0_tbl[REGION_COUNT_SUMS];
+@@ -1072,8 +1242,14 @@ best_huffman_divide(const lame_internal_flags * const gfc, gr_info * const gi)
+ 
+     huffman2 = gi->huffman;
+     if (gi->granule.block_type == NORM_TYPE) {
+-        recalc_divide_init(gfc, gi, ix, r01_bits, r01_div, r0_tbl, r1_tbl);
+-        recalc_divide_sub(gfc, &huffman2, gi, ix, r01_bits, r01_div, r0_tbl, r1_tbl);
++        int const *const boundary = gfc->scalefac_band.l;
++        memset(cost, 0, sizeof cost[0]);
++        while (boundary[bands + 1] < huffman2.big_values) {
++            add_band_cost(gfc, cost + bands, ix + boundary[bands], ix + boundary[bands + 1]);
++            ++bands;
++        }
++        recalc_divide_init(cost, bands, r01_bits, r01_div, r0_tbl, r1_tbl);
++        recalc_divide_sub(gfc, &huffman2, gi, ix, cost, bands, r01_bits, r01_div, r0_tbl, r1_tbl);
+     }
+ 
+     i = huffman2.big_values;
+@@ -1107,7 +1283,7 @@ best_huffman_divide(const lame_internal_flags * const gfc, gr_info * const gi)
+     huffman2.count1bits = a1;
+ 
+     if (gi->granule.block_type == NORM_TYPE)
+-        recalc_divide_sub(gfc, &huffman2, gi, ix, r01_bits, r01_div, r0_tbl, r1_tbl);
++        recalc_divide_sub(gfc, &huffman2, gi, ix, cost, bands, r01_bits, r01_div, r0_tbl, r1_tbl);
+     else {
+         /* Count the number of bits necessary to code the bigvalues region. */
+         huffman2.part2_3_length = a1;
+@@ -1502,6 +1678,8 @@ huffman_init(lame_internal_flags * const gfc)
+ {
+     int     i;
+ 
++    init_huffman_costs(gfc);
++
+     /* Ascending, so the widest implementation the machine offers is the one
+        left standing, and a tier that has no routines of its own still gets
+        everything the tiers below it provide. */
+diff --git a/libmp3lame/util.c b/libmp3lame/util.c
+index c0e479b..c00aabe 100644
+--- a/libmp3lame/util.c
++++ b/libmp3lame/util.c
+@@ -33,7 +33,6 @@
+ #include "util.h"
+ #include "tables.h"
+ 
+-#define PRECOMPUTE
+ #if defined(__FreeBSD__) && !defined(__alpha__)
+ # include <machine/floatingpoint.h>
+ #endif
+@@ -166,23 +165,9 @@ free_init_state(lame_internal_flags * const gfc)
+ void
+ freegfc(lame_internal_flags * const gfc)
+ {                       /* bit stream structure */
+-    int     i;
+-
+     if (gfc == 0) return;
+ 
+-    for (i = 0; i <= 2 * BPC; i++)
+-        if (gfc->sv_enc.blackfilt[i] != NULL) {
+-            free(gfc->sv_enc.blackfilt[i]);
+-            gfc->sv_enc.blackfilt[i] = NULL;
+-        }
+-    if (gfc->sv_enc.inbuf_old[0]) {
+-        free(gfc->sv_enc.inbuf_old[0]);
+-        gfc->sv_enc.inbuf_old[0] = NULL;
+-    }
+-    if (gfc->sv_enc.inbuf_old[1]) {
+-        free(gfc->sv_enc.inbuf_old[1]);
+-        gfc->sv_enc.inbuf_old[1] = NULL;
+-    }
++    free(gfc->sv_enc.blackfilt);
+ 
+     if (gfc->bs.buf != NULL) {
+         free(gfc->bs.buf);
+@@ -580,23 +565,85 @@ gcd(int i, int j)
+     return j ? gcd(j, i % j) : i;
+ }
+ 
++#if defined(LAME_SSE2_BASELINE_MATH)
++enum { RESAMPLE_GROUP = 4 };
+ 
++/**
++ * @internal
++ * @brief Convolve independent output windows in parallel, in tap order.
++ * @param out Destination buffers.
++ * @param start First destination index.
++ * @param src Current input block for each channel.
++ * @param channels Number of channels, one or two.
++ * @param pos First input index of each complete window.
++ * @param windows Coefficients for the corresponding fractional phases.
++ * @param taps Coefficient count per window.
++ * @param count Number of valid outputs per channel, at most RESAMPLE_GROUP.
++ */
++# if !defined(__clang__)
++__attribute__((optimize("no-associative-math")))
++# endif
++static void
++resample_group(sample_t *const out[2], int start, const sample_t *const src[2], int channels,
++               const int *pos, const sample_t *const *windows, int taps, int count)
++{
++# if defined(__clang__)
++#  pragma clang fp reassociate(off)
++# endif
++    /* Allow parallel operations across outputs, keeping each sum in the
++     * same order as the loop that also handles input from the history. */
++    FLOAT sum[2][RESAMPLE_GROUP] = { { 0 } };
++    if (channels == 2) {
++        for (int t = 0; t < taps; ++t)
++            for (int p = 0; p < RESAMPLE_GROUP; ++p) {
++                FLOAT const coeff = windows[p][t];
++                sum[0][p] += src[0][pos[p] + t] * coeff;
++                sum[1][p] += src[1][pos[p] + t] * coeff;
++            }
++    } else {
++        for (int t = 0; t < taps; ++t)
++            for (int p = 0; p < RESAMPLE_GROUP; ++p)
++                sum[0][p] += src[0][pos[p] + t] * windows[p][t];
++    }
++    for (int ch = 0; ch < channels; ++ch) {
++        if (count == RESAMPLE_GROUP)
++            memcpy(out[ch] + start, sum[ch], sizeof(sum[ch]));
++        else
++            memcpy(out[ch] + start, sum[ch], count * sizeof(sample_t));
++    }
++}
++#endif
+ 
++/**
++ * @internal
++ * @brief Filter both channels at a common sequence of input times.
++ * @param gfc encoder state.
++ * @param mfbuf output buffers, with mf_size samples already filled.
++ * @param desired_len maximum number of new samples per channel.
++ * @param inbuf input buffers.
++ * @param len input samples available per channel.
++ * @param num_used on success, input samples consumed per channel.
++ * @return samples produced per channel, or -1 on allocation failure.
++ */
+ static int
+-fill_buffer_resample(lame_internal_flags * gfc,
+-                     sample_t * outbuf,
+-                     int desired_len, sample_t const *inbuf, int len, int *num_used, int ch)
++fill_buffer_resample(lame_internal_flags *gfc, sample_t *const mfbuf[2], int desired_len,
++                     sample_t const *const inbuf[2], int len, int *num_used)
+ {
+     SessionConfig_t const *const cfg = &gfc->cfg;
+     EncStateVar_t *esv = &gfc->sv_enc;
+     double  resample_ratio = (double)cfg->samplerate_in / (double)cfg->samplerate_out;
+-    int     BLACKSIZE;
++    int taps;
+     FLOAT   offset;
+     int     i, j = 0, k;
++#if defined(LAME_SSE2_BASELINE_MATH)
++    int pos[RESAMPLE_GROUP], pending = 0;
++    const sample_t *windows[RESAMPLE_GROUP];
++    int const batch = vector_implementation(gfc) >= VECTOR_IMPL_SSE2;
++#endif
+     int     filter_l;
+-    int     alloc_failed;
+     FLOAT   fcn, intratio;
+-    FLOAT  *inbuf_old;
++    int const mf_size = esv->mf_size;
++    int ch;
+     int     bpc;             /* number of convolution functions to pre-compute */
+     bpc = cfg->samplerate_out / gcd(cfg->samplerate_out, cfg->samplerate_in);
+     if (bpc > BPC)
+@@ -610,64 +657,42 @@ fill_buffer_resample(lame_internal_flags * gfc,
+     filter_l += intratio; /* unless resample_ratio=int, it must be even */
+ 
+ 
+-    BLACKSIZE = filter_l + 1; /* size of data needed for FIR */
++    taps = filter_l + 1; /* size of data needed for FIR */
+ 
+-    if (gfc->fill_buffer_resample_init == 0) {
+-        esv->inbuf_old[0] = lame_calloc(sample_t, BLACKSIZE);
+-        esv->inbuf_old[1] = lame_calloc(sample_t, BLACKSIZE);
+-        for (i = 0; i <= 2 * bpc; ++i)
+-            esv->blackfilt[i] = lame_calloc(sample_t, BLACKSIZE);
+-
+-        alloc_failed = (esv->inbuf_old[0] == NULL || esv->inbuf_old[1] == NULL);
+-        for (i = 0; i <= 2 * bpc; ++i) {
+-            if (esv->blackfilt[i] == NULL) {
+-                alloc_failed = 1;
+-            }
+-        }
+-        if (alloc_failed) {
+-            if (esv->inbuf_old[0]) {
+-                free(esv->inbuf_old[0]);
+-                esv->inbuf_old[0] = 0;
+-            }
+-            if (esv->inbuf_old[1]) {
+-                free(esv->inbuf_old[1]);
+-                esv->inbuf_old[1] = 0;
+-            }
+-            for (i = 0; i <= 2 * bpc; ++i) {
+-                if (esv->blackfilt[i]) {
+-                    free(esv->blackfilt[i]);
+-                    esv->blackfilt[i] = 0;
+-                }
+-            }
++    if (esv->blackfilt == NULL) {
++        /* At most (2 * BPC + 1) windows of RESAMPLE_HELD_INPUT samples. */
++        size_t const window_count = 2 * bpc + 1;
++        esv->blackfilt = lame_calloc(sample_t, window_count * taps);
++        if (esv->blackfilt == NULL) {
+             ERRORF(gfc, "Error: can't allocate resample buffers\n");
+             return -1;
+         }
+ 
+-        esv->itime[0] = 0;
+-        esv->itime[1] = 0;
++        esv->itime = 0;
+ 
+         /* precompute blackman filter coefficients */
+         for (j = 0; j <= 2 * bpc; j++) {
++            sample_t *const window = esv->blackfilt + j * taps;
+             FLOAT   sum = 0.;
+             offset = (j - bpc) / (2. * bpc);
+             for (i = 0; i <= filter_l; i++)
+-                sum += esv->blackfilt[j][i] = blackman(i - offset, fcn, filter_l);
++                sum += window[i] = blackman(i - offset, fcn, filter_l);
+             for (i = 0; i <= filter_l; i++)
+-                esv->blackfilt[j][i] /= sum;
++                window[i] /= sum;
+         }
+-        gfc->fill_buffer_resample_init = 1;
+     }
+ 
+-    inbuf_old = esv->inbuf_old[ch];
+-
++    /* All windows in this call, including the last partial group, use
++     * the same starting time. Advance it once after filtering. */
++    double const itime = esv->itime;
+     /* time of j'th element in inbuf = itime + j/ifreq; */
+     /* time of k'th element in outbuf   =  j/ofreq */
+     for (k = 0; k < desired_len; k++) {
+         double  time0 = k * resample_ratio; /* time of k'th output sample */
+-        FLOAT   xvalue;
+-        int     joff;
++        int joff;
++        sample_t const *window;
+ 
+-        j = floor(time0 - esv->itime[ch]);
++        j = floor(time0 - itime);
+ 
+         /* check if we need more input data */
+         if ((filter_l + j - filter_l / 2) >= len)
+@@ -675,10 +700,10 @@ fill_buffer_resample(lame_internal_flags * gfc,
+ 
+         /* blackman filter.  by default, window centered at j+.5(filter_l%2) */
+         /* but we want a window centered at time0.   */
+-        offset = (time0 - esv->itime[ch] - (j + .5 * (filter_l % 2)));
++        offset = (time0 - itime - (j + .5 * (filter_l % 2)));
+         /* offset is bounded to [-0.5, +0.5) by construction, so joff below
+-           always lands within blackfilt[0 .. 2*bpc] and never over-indexes
+-           the table: for a non-integer resample ratio filter_l is odd, making
++           always selects one of the 2*bpc + 1 precomputed windows
++           in the table: for a non-integer resample ratio filter_l is odd, making
+            offset the fractional part of (time0 - itime) minus 0.5; for a
+            (near-)integer ratio the intratio branch above is only taken when
+            the ratio is an *exact* integer (samplerate_in an exact multiple of
+@@ -687,56 +712,63 @@ fill_buffer_resample(lame_internal_flags * gfc,
+            assert is a development-time sanity check, compiled out under NDEBUG. */
+         assert(fabs(offset) <= .501);
+ 
+-        /* find the closest precomputed window for this offset: */
++        /* Find the closest precomputed window for this offset. */
+         joff = floor((offset * 2 * bpc) + bpc + .5);
+-
+-        xvalue = 0.;
+-        for (i = 0; i <= filter_l; ++i) {
+-            int const j2 = i + j - filter_l / 2;
+-            sample_t y;
+-            assert(j2 < len);
+-            assert(j2 + BLACKSIZE >= 0);
+-            y = (j2 < 0) ? inbuf_old[BLACKSIZE + j2] : inbuf[j2];
+-#ifdef PRECOMPUTE
+-            xvalue += y * esv->blackfilt[joff][i];
+-#else
+-            xvalue += y * blackman(i - offset, fcn, filter_l); /* very slow! */
++        window = esv->blackfilt + joff * taps;
++        /* The last tap bounds all reads from the current input block. */
++        assert(j + filter_l - filter_l / 2 < len);
++#if defined(LAME_SSE2_BASELINE_MATH)
++        if (batch && j >= filter_l / 2) {
++            /* From here on all taps come from this input block. */
++            pos[pending] = j - filter_l / 2;
++            windows[pending] = window;
++            if (++pending == RESAMPLE_GROUP) {
++                resample_group(mfbuf, mf_size + k + 1 - pending, inbuf, cfg->channels_out, pos,
++                               windows, taps, pending);
++                pending = 0;
++            }
++            continue;
++        }
+ #endif
++        for (ch = 0; ch < cfg->channels_out; ++ch) {
++            FLOAT value = 0;
++            sample_t const *const history = esv->inbuf_old[ch];
++            sample_t const *const input = inbuf[ch];
++            for (i = 0; i <= filter_l; ++i) {
++                int const j2 = i + j - filter_l / 2;
++                /* Negative indices count back from the end of this channel's history. */
++                sample_t const *const src = j2 < 0 ? history + taps : input;
++                assert(j2 + taps >= 0);
++                sample_t const coeff = window[i];
++                value += src[j2] * coeff;
++            }
++            mfbuf[ch][mf_size + k] = value;
+         }
+-        outbuf[k] = xvalue;
+     }
+ 
+-
+-    /* k = number of samples added to outbuf */
+-    /* last k sample used data from [j-filter_l/2,j+filter_l-filter_l/2]  */
+-
+-    /* how many samples of input data were used:  */
+-    *num_used = Min(len, filter_l + j - filter_l / 2);
+-
+-    /* adjust our input time counter.  Incriment by the number of samples used,
+-     * then normalize so that next output sample is at time 0, next
+-     * input buffer is at time itime[ch] */
+-    esv->itime[ch] += *num_used - k * resample_ratio;
+-
+-    /* save the last BLACKSIZE samples into the inbuf_old buffer */
+-    if (*num_used >= BLACKSIZE) {
+-        for (i = 0; i < BLACKSIZE; i++)
+-            inbuf_old[i] = inbuf[*num_used + i - BLACKSIZE];
++#if defined(LAME_SSE2_BASELINE_MATH)
++    if (pending) {
++        /* Repeat a known complete window in unused lanes. Never read or
++         * publish an extra sample when the input ends between groups. */
++        for (int p = pending; p < RESAMPLE_GROUP; ++p) {
++            pos[p] = pos[0];
++            windows[p] = windows[0];
++        }
++        resample_group(mfbuf, mf_size + k - pending, inbuf, cfg->channels_out, pos, windows, taps,
++                       pending);
+     }
+-    else {
+-        /* shift in *num_used samples into inbuf_old  */
+-        int const n_shift = BLACKSIZE - *num_used; /* number of samples to shift */
+-
+-        /* shift n_shift samples by *num_used, to make room for the
+-         * num_used new samples */
+-        for (i = 0; i < n_shift; ++i)
+-            inbuf_old[i] = inbuf_old[i + *num_used];
+-
+-        /* shift in the *num_used samples */
+-        for (j = 0; i < BLACKSIZE; ++i, ++j)
+-            inbuf_old[i] = inbuf[j];
+-
+-        assert(j == *num_used);
++#endif
++    /* Retain the input needed by the next window, including partial blocks. */
++    *num_used = Min(len, filter_l + j - filter_l / 2);
++    esv->itime = itime + (*num_used - k * resample_ratio);
++
++    for (ch = 0; ch < cfg->channels_out; ++ch) {
++        sample_t *const history = esv->inbuf_old[ch];
++        int const keep = Min(*num_used, taps);
++        int const retained = taps - keep;
++        if (retained > 0)
++            memmove(history, history + keep, retained * sizeof(*history));
++        memcpy(history + retained, inbuf[ch] + (*num_used - keep), keep * sizeof(*history));
+     }
+     return k;           /* return the number samples created at the new samplerate */
+ }
+@@ -763,14 +795,9 @@ fill_buffer(lame_internal_flags * gfc,
+ 
+     /* copy in new samples into mfbuf, with resampling if necessary */
+     if (isResamplingNecessary(cfg)) {
+-        do {
+-            nout =
+-                fill_buffer_resample(gfc, &mfbuf[ch][mf_size],
+-                                     framesize, in_buffer[ch], nsamples, n_in, ch);
+-            if (nout < 0) {
+-                return -1;
+-            }
+-        } while (++ch < nch);
++        nout = fill_buffer_resample(gfc, mfbuf, framesize, in_buffer, nsamples, n_in);
++        if (nout < 0)
++            return -1;
+         *n_out = nout;
+     }
+     else {
+@@ -1520,9 +1547,6 @@ disable_FPE(void)
+  ***********************************************************************/
+ 
+ 
+-#define LOG2_SIZE       (512)
+-#define LOG2_SIZE_L2    (9)
+-
+ static ieee754_float32_t log_table[LOG2_SIZE + 1];
+ 
+ 
+diff --git a/libmp3lame/util.h b/libmp3lame/util.h
+index aa4db89..61627bd 100644
+--- a/libmp3lame/util.h
++++ b/libmp3lame/util.h
+@@ -100,6 +100,7 @@ extern  "C" {
+ 
+ /* log/log10 approximations */
+ #ifdef USE_FAST_LOG
++enum { LOG2_SIZE_L2 = 9, LOG2_SIZE = 1 << LOG2_SIZE_L2 };
+ #define         FAST_LOG10(x)       (fast_log2(x)*(LOG2/LOG10))
+ #define         FAST_LOG10_X(x,y)   (fast_log2(x)*(LOG2/LOG10*(y)))
+ #else
+@@ -212,6 +213,10 @@ extern  "C" {
+         FLOAT   attack_threshold[4];
+         FLOAT   decay;
+         int     force_short_block_calc;
++#ifdef USE_FAST_LOG
++        /* One byte per fast_log2 interpolation interval over [1,4). */
++        uint8_t mask_add[2 * LOG2_SIZE];
++#endif
+     } PsyConst_t;
+ 
+ 
+@@ -256,9 +261,9 @@ extern  "C" {
+ #define RESAMPLE_HELD_INPUT (RESAMPLE_FILTER_LENGTH + 2)
+         /* the largest output/input rate ratio lame_init_params() accepts */
+ #define MAX_UPSAMPLING_RATIO 128
+-        double  itime[2]; /* float precision seems to be not enough */
+-        sample_t *inbuf_old[2];
+-        sample_t *blackfilt[2 * BPC + 1];
++        double itime; /* common input time for both channels */
++        sample_t inbuf_old[2][RESAMPLE_HELD_INPUT];
++        sample_t *blackfilt; /* contiguous FIR windows, allocated only for resampling */
+ 
+         FLOAT   pefirbuf[19];
+         
+@@ -565,6 +570,14 @@ extern  "C" {
+ #endif
+     } vector_impl_t;
+ 
++    /* These optimizations preserve the rounding of the generic x86-64 build.
++     * A higher compilation target can fuse multiply-adds or regroup sums.
++     * Keep that target's original loops. Runtime vector selection still applies. */
++#if defined(HAVE_SSE2_INTRINSICS) && defined(__GNUC__) && defined(__x86_64__) &&                   \
++    defined(__SSE2_MATH__) && defined(__SSE_MATH__) && !defined(__AVX__)
++# define LAME_SSE2_BASELINE_MATH 1
++#endif
++
+ 
+     struct lame_internal_flags {
+ 
+@@ -592,7 +605,6 @@ extern  "C" {
+         int     lame_init_params_successful;
+         int     lame_encode_frame_init;
+         int     iteration_init_init;
+-        int     fill_buffer_resample_init;
+ 
+         SessionConfig_t cfg;
+         uint16_t nMusicCRC;
+@@ -644,6 +656,13 @@ extern  "C" {
+         plotting_data *pinfo;
+         hip_t hip;
+ 
++        /* Base lengths of all Huffman codes for each pair of magnitudes. */
++        uint8_t huff_lengths[16][16][16];
++#if defined(HAVE_AVX2_INTRINSICS)
++        /* Packed table 32 and 33 costs for two count1 quadruples. */
++        uint16_t count1_lengths[256];
++#endif
++
+         /* functions to replace with CPU feature optimized versions in takehiro.c */
+         int     (*choose_table) (const int *ix, const int *const end, int *const s);
+         void    (*fft_fht) (FLOAT *, int);
+diff --git a/libmp3lame/vbrquantize.c b/libmp3lame/vbrquantize.c
+index 79c578f..844ec80 100644
+--- a/libmp3lame/vbrquantize.c
++++ b/libmp3lame/vbrquantize.c
+@@ -34,6 +34,7 @@
+ #include "vbrquantize.h"
+ #include "quantize_pvt.h"
+ #include "vector/lame_intrin.h"
++#include <float.h>
+ 
+ 
+ 
+@@ -151,6 +152,22 @@ find_lowest_scalefac(const FLOAT xr34)
+     uint8_t sf = 128, delsf = 64;
+     uint8_t i;
+     FLOAT const ixmax_val = IXMAX_VAL;
++#if FLT_RADIX == 2 && FLT_MANT_DIG == 24
++    /* Estimate log2(xr34) in sixteenths from the exponent and the top
++     * four fraction bits. IXMAX_VAL is just above 2^13, and ipow20
++     * decreases by 3/16 of an octave per step. Accept the estimate only
++     * when the same comparisons as the binary search bracket the answer. */
++    if (sizeof(xr34) == sizeof(uint32_t)) {
++        enum { EXP_BIAS = 127, IXMAX_EXP = 13, FRACTION_BITS = 23, KEPT_BITS = 4 };
++        uint32_t bits;
++        memcpy(&bits, &xr34, sizeof(bits));
++        int const bin = (int)(bits >> (FRACTION_BITS - KEPT_BITS)) - (EXP_BIAS + IXMAX_EXP) * 16;
++        int const lo = (GLOBAL_GAIN_UNITY * 3 + bin) / 3;
++        if (lo >= 1 && lo <= GLOBAL_GAIN_MAX - 2 && ipow20[lo] * xr34 > ixmax_val &&
++            ipow20[lo + 2] * xr34 <= ixmax_val)
++            return (uint8_t)(lo + 1 + (ipow20[lo + 1] * xr34 > ixmax_val));
++    }
++#endif
+     for (i = 0; i < 8; ++i) {
+         FLOAT const xfsf = ipow20[sf] * xr34;
+         if (xfsf <= ixmax_val) {
+@@ -222,22 +239,19 @@ k_34_4(DOUBLEX x[4], int l3[4])
+  */
+ #define CALC_SFB_NOISE_VECTOR_MIN      8
+ 
+-/** @internal
+- * This routine has an SSE2 version only.  On the tested CPUs, AVX2 and
+- * AVX-512 versions are not faster.  The AVX-512 version costs about 5 % of a
+- * `-V 2` encode on Ice Lake, and is at the noise floor on Zen 4.
+- *
+- * The reason is the reduction.  It is done four blocks at a time, so that the
+- * output is the same on all CPUs.  A wider vector does not change this, so the
+- * extra lanes only add cost.  The hardware gather of AVX2 is also not faster
+- * than the manual gather of SSE2 on the tested cores.  The measurements are in
+- * @ref vector_dispatch.
+- *
+- * A routine may exist at one tier only, and this is such a routine.
++/**
++ * @internal
++ * @brief Evaluate the squared noise of one band at a trial step.
++ * @param xr,xr34 Spectral coefficients and their magnitudes to the 3/4 power.
++ * @param bw Number of coefficients in the band.
++ * @param sf Trial step.
++ * @param sf_min First step that fits in the quantizer.
++ * @param impl Selected vector tier.
++ * @return Sum of squared errors.
+  */
+ static  FLOAT
+ calc_sfb_noise_x34(const FLOAT * xr, const FLOAT * xr34, unsigned int bw, uint8_t sf,
+-                   LAME_UNUSED vector_impl_t impl)
++                   LAME_UNUSED uint8_t sf_min, LAME_UNUSED vector_impl_t impl)
+ {
+     DOUBLEX x[4];
+     int     l3[4];
+@@ -252,6 +266,18 @@ calc_sfb_noise_x34(const FLOAT * xr, const FLOAT * xr34, unsigned int bw, uint8_
+ #if !TAKEHIRO_IEEE754_HACK
+ #if defined( HAVE_SSE2_INTRINSICS )
+     if (impl >= VECTOR_IMPL_SSE2 && bw >= CALC_SFB_NOISE_VECTOR_MIN) {
++        /* At sf_min the scaled peak is at most IXMAX_VAL. Each additional
++         * step multiplies it by 2^(-3/16). After 43 steps it is below 31,
++         * after 55 below 7. Both indices still fit after adding adj43 < 1.
++         * Keep the full-table path for every other band. */
++#  if defined(LAME_SSE2_BASELINE_MATH) && defined(HAVE_AVX512_INTRINSICS)
++        if (impl >= VECTOR_IMPL_AVX512 && sf - sf_min >= 43)
++            return calc_sfb_noise_x34_avx512(xr, xr34, bw, sfpow, sfpow34, adj43, pow43);
++#  endif
++#  if defined(LAME_SSE2_BASELINE_MATH) && defined(HAVE_AVX2_INTRINSICS)
++        if (impl >= VECTOR_IMPL_AVX2 && sf - sf_min >= 55)
++            return calc_sfb_noise_x34_avx2(xr, xr34, bw, sfpow, sfpow34, adj43, pow43);
++#  endif
+         return calc_sfb_noise_x34_sse2(xr, xr34, bw, sfpow, sfpow34, adj43, pow43);
+     }
+ #endif
+@@ -309,11 +335,11 @@ typedef struct calc_noise_cache calc_noise_cache_t;
+ 
+ static  uint8_t
+ tri_calc_sfb_noise_x34(const FLOAT * xr, const FLOAT * xr34, FLOAT l3_xmin, unsigned int bw,
+-                       uint8_t sf, calc_noise_cache_t * did_it, vector_impl_t impl)
++                       uint8_t sf, uint8_t sf_min, calc_noise_cache_t *did_it, vector_impl_t impl)
+ {
+     if (did_it[sf].valid == 0) {
+         did_it[sf].valid = 1;
+-        did_it[sf].value = calc_sfb_noise_x34(xr, xr34, bw, sf, impl);
++        did_it[sf].value = calc_sfb_noise_x34(xr, xr34, bw, sf, sf_min, impl);
+     }
+     if (l3_xmin < did_it[sf].value) {
+         return 1;
+@@ -322,7 +348,7 @@ tri_calc_sfb_noise_x34(const FLOAT * xr, const FLOAT * xr34, FLOAT l3_xmin, unsi
+         uint8_t const sf_x = sf + 1;
+         if (did_it[sf_x].valid == 0) {
+             did_it[sf_x].valid = 1;
+-            did_it[sf_x].value = calc_sfb_noise_x34(xr, xr34, bw, sf_x, impl);
++            did_it[sf_x].value = calc_sfb_noise_x34(xr, xr34, bw, sf_x, sf_min, impl);
+         }
+         if (l3_xmin < did_it[sf_x].value) {
+             return 1;
+@@ -332,7 +358,7 @@ tri_calc_sfb_noise_x34(const FLOAT * xr, const FLOAT * xr34, FLOAT l3_xmin, unsi
+         uint8_t const sf_x = sf - 1;
+         if (did_it[sf_x].valid == 0) {
+             did_it[sf_x].valid = 1;
+-            did_it[sf_x].value = calc_sfb_noise_x34(xr, xr34, bw, sf_x, impl);
++            did_it[sf_x].value = calc_sfb_noise_x34(xr, xr34, bw, sf_x, sf_min, impl);
+         }
+         if (l3_xmin < did_it[sf_x].value) {
+             return 1;
+@@ -365,6 +391,39 @@ guess_scalefac_x34(LAME_UNUSED const FLOAT * xr, LAME_UNUSED const FLOAT * xr34,
+ }
+ 
+ 
++#if !TAKEHIRO_IEEE754_HACK
++/**
++ * @internal
++ * @brief Bound the squared noise of a band and both adjacent steps.
++ *
++ * At sf_min every scaled magnitude is at most IXMAX_VAL. At the
++ * finest of the three trials this gives M = IXMAX_VAL * 2^(-3*delta/16).
++ * The default quantizer adds adj43[k] in [0.4, 0.6] and truncates.
++ * Allow 5/8 for the change in magnitude, including rounding. By the
++ * derivative of x^(4/3), the reconstruction error before scaling is at
++ * most (5/6) * (M+1)^(1/3). Since M+1 <= 2*max(1,M), the squared
++ * error is below max(1.2, 450 * 2^(-delta/8)) for IXMAX_VAL = 8206.
++ * Round up both constants to powers of two for floating-point headroom.
++ * Integer division rounds the decay up, and the coarsest trial gives the
++ * largest reconstruction scale. No monotonicity of the noise is assumed.
++ *
++ * @param bw Number of coefficients in the band.
++ * @param sf Trial step, strictly greater than sf_min.
++ * @param sf_min First step that fits in the quantizer.
++ * @return A conservative upper bound on the three noise sums.
++ */
++static inline FLOAT
++band_noise_limit(unsigned int bw, uint8_t sf, uint8_t sf_min)
++{
++    int const delta = sf - sf_min - 1;
++    /* The pow20 table includes step 256 for sf == 255. */
++    FLOAT const scale = pow20[sf + 1 + Q_MAX2];
++    FLOAT const decay = pow20[GLOBAL_GAIN_UNITY + Q_MAX2 - delta / 2];
++    return bw * scale * scale * Max(2.f, 512.f * decay);
++}
++#endif
++
++
+ /* the find_scalefac* routines calculate
+  * a quantization step size which would
+  * introduce as much noise as is allowed.
+@@ -389,7 +448,11 @@ find_scalefac_x34(const FLOAT * xr, const FLOAT * xr34, FLOAT l3_xmin, unsigned
+             sf += delsf;
+         }
+         else {
+-            uint8_t const bad = tri_calc_sfb_noise_x34(xr, xr34, l3_xmin, bw, sf, did_it, impl);
++            uint8_t bad = 0;
++#if !TAKEHIRO_IEEE754_HACK
++            if (l3_xmin < band_noise_limit(bw, sf, sf_min))
++#endif
++                bad = tri_calc_sfb_noise_x34(xr, xr34, l3_xmin, bw, sf, sf_min, did_it, impl);
+             if (bad) {  /* distortion.  try a smaller scalefactor */
+                 sf -= delsf;
+             }
+diff --git a/libmp3lame/vector/avx2_choose_table.c b/libmp3lame/vector/avx2_choose_table.c
+index b474e7d..49ed8aa 100644
+--- a/libmp3lame/vector/avx2_choose_table.c
++++ b/libmp3lame/vector/avx2_choose_table.c
+@@ -22,16 +22,13 @@
+ /**
+  * \file
+  * \internal
+- * \brief The AVX2 region maximum of the Huffman table search (ix_max_avx2()).
++ * \brief The AVX2 region maximum and count1 search.
+  */
+ 
+ /*
+- *  Only the region maximum is here.  The table lookups this file might be
+- *  expected to hold as well are faster in their SSE2 form: the gather
+- *  instruction has to service sixteen-bit indices from a thirty-two-bit
+- *  table, which wastes half of every gather, and it did not repay that in
+- *  measurement.  They are therefore left where they are, and this file is
+- *  what remains of the wider tier - a maximum over sixteen values at a time.
++ *  The pair table lookups stay in their SSE2 form. The count1 region
++ *  contains only zeros and ones, so eight coefficients form a single
++ *  eight-bit index and one lookup supplies both prices.
+  */
+ 
+ #ifdef HAVE_CONFIG_H
+@@ -50,36 +47,97 @@
+ 
+ #include <immintrin.h>
+ 
++/**
++ * @internal
++ * @brief Extract one bit per binary magnitude to index two quadruples.
++ * @param x Eight magnitudes, all zero or one.
++ * @return Index into count1_lengths.
++ */
++static inline AVX2_FUNCTION int
++count1_key(__m256i x)
++{
++    return _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_slli_epi32(x, 31)));
++}
++
++/**
++ * @internal
++ * @brief Trim trailing zero pairs and count the binary tail eight values at a time.
++ * @param ix Quantized magnitudes.
++ * @param n Even number of input values.
++ * @param lengths Packed costs for all 256 possible binary patterns.
++ * @param end Receives the end of the last nonzero pair.
++ * @param bits32,bits33 Receive the two bit counts for the groups consumed.
++ * @return Number of leading values left for the scalar quadruple scan.
++ */
+ AVX2_FUNCTION int
+-ix_max_avx2(const int *ix, const int *const end)
++count1_avx2(const int *ix, int n, const uint16_t *lengths, int *end, int *bits32, int *bits33)
+ {
+-    __m256i acc = _mm256_setzero_si256();
+-    __m128i r;
+-    int     max;
++    __m256i const high_bits = _mm256_set1_epi32(-2);
++    uint32_t sum = 0;
++    for (; n >= 8; n -= 8) {
++        __m256i const x = _mm256_loadu_si256((const __m256i *)(ix + n - 8));
++        if (!_mm256_testz_si256(x, x))
++            break;
++    }
++    while (n >= 2 && !(ix[n - 1] | ix[n - 2]))
++        n -= 2;
++    *end = n;
+ 
+-    while (end - ix >= 16) {
+-        __m256i const a = _mm256_loadu_si256((const __m256i *) ix);
+-        __m256i const b = _mm256_loadu_si256((const __m256i *) (ix + 8));
+-        /* the narrowing works within each half, so the sixteen values come
+-           out interleaved; a maximum is indifferent to their order */
+-        acc = _mm256_max_epi16(acc, _mm256_packs_epi32(a, b));
+-        ix += 16;
++    for (; n >= 16; n -= 16) {
++        __m256i const a = _mm256_loadu_si256((const __m256i *)(ix + n - 8));
++        __m256i const b = _mm256_loadu_si256((const __m256i *)(ix + n - 16));
++        if (!_mm256_testz_si256(_mm256_or_si256(a, b), high_bits))
++            break;
++        sum += lengths[count1_key(a)] + lengths[count1_key(b)];
++    }
++    if (n >= 8) {
++        __m256i const x = _mm256_loadu_si256((const __m256i *)(ix + n - 8));
++        if (_mm256_testz_si256(x, high_bits)) {
++            sum += lengths[count1_key(x)];
++            n -= 8;
++        }
+     }
+-    r = _mm_max_epi16(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+-    r = _mm_max_epi16(r, _mm_shuffle_epi32(r, _MM_SHUFFLE(1, 0, 3, 2)));
+-    r = _mm_max_epi16(r, _mm_shuffle_epi32(r, _MM_SHUFFLE(2, 3, 0, 1)));
+-    r = _mm_max_epi16(r, _mm_shufflelo_epi16(r, _MM_SHUFFLE(2, 3, 0, 1)));
+-    max = _mm_extract_epi16(r, 0);
++    *bits32 = (int)(sum & ((1u << COUNT1_SHIFT) - 1u));
++    *bits33 = (int)(sum >> COUNT1_SHIFT);
++    return n;
++}
+ 
+-    /* Up to fifteen values are left.  They are counted here rather than
+-       handed to the SSE2 routine, so that no call sits between the wide
+-       registers and the end of the function. */
+-    while (ix < end) {
+-        int const x = *ix++;
+-        if (max < x)
+-            max = x;
++/**
++ * @internal
++ * @brief Find the maximum Huffman magnitude in a region.
++ * @param ix,end First magnitude and one past the last.
++ * @return The peak, possibly saturated above IXMAX_VAL.
++ */
++AVX2_FUNCTION int
++ix_max_avx2(const int *ix, const int *const end)
++{
++    if (end - ix < 16) {
++        int peak = 0;
++        while (ix < end) {
++            int const x = *ix++;
++            if (peak < x)
++                peak = x;
++        }
++        return peak;
++    }
++
++    /* Cover the tail with the last full block. Any overlap with the
++     * forward scan leaves the maximum unchanged. */
++    const int *const last = end - 16;
++    __m256i a = _mm256_loadu_si256((const __m256i *)last);
++    __m256i b = _mm256_loadu_si256((const __m256i *)(last + 8));
++    for (; ix < last; ix += 16) {
++        a = _mm256_max_epi32(a, _mm256_loadu_si256((const __m256i *)ix));
++        b = _mm256_max_epi32(b, _mm256_loadu_si256((const __m256i *)(ix + 8)));
+     }
+-    return max;
++
++    /* Narrow once. The unsigned minimum of the complements locates
++     * the largest of the eight remaining magnitudes. */
++    __m256i const peaks = _mm256_max_epi32(a, b);
++    __m128i const packed =
++        _mm_packs_epi32(_mm256_castsi256_si128(peaks), _mm256_extracti128_si256(peaks, 1));
++    __m128i const inv = _mm_xor_si128(packed, _mm_set1_epi16(-1));
++    return UINT16_MAX - _mm_extract_epi16(_mm_minpos_epu16(inv), 0);
+ }
+ 
+ #endif /* HAVE_AVX2_INTRINSICS */
+diff --git a/libmp3lame/vector/avx2_quantize_lines.c b/libmp3lame/vector/avx2_quantize_lines.c
+index 6987951..091ab43 100644
+--- a/libmp3lame/vector/avx2_quantize_lines.c
++++ b/libmp3lame/vector/avx2_quantize_lines.c
+@@ -26,10 +26,9 @@
+  */
+ 
+ /*
+- *  Unlike the Huffman table lookups, this one has a gather worth having: the
+- *  table is thirty-two-bit floats and the indices are thirty-two-bit, so no
+- *  lane is wasted, and the instruction replaces four round trips through
+- *  general registers and the shuffles that reassembled them.
++ *  Many blocks use only the first eight adjustments. When all eight
++ *  indices fit in three bits a single permutation selects those entries.
++ *  Otherwise the gather reads the same table with full-width indices.
+  *
+  *  Every value is computed exactly as the scalar loop computes it - a gather
+  *  is a load, and the arithmetic around it is elementwise - so this tier and
+@@ -70,7 +69,10 @@ quantize_lines_xrpow_avx2(unsigned int l, FLOAT istep, const FLOAT * xr, int *ix
+ 
+     while (l >= 2) {
+         __m256 const x = _mm256_mul_ps(_mm256_loadu_ps(xr), vistep);
+-        __m256 const a = _mm256_i32gather_ps(adj, _mm256_cvttps_epi32(x), 4);
++        __m256i const r = _mm256_cvttps_epi32(x);
++        __m256 const a = _mm256_testz_si256(r, _mm256_set1_epi32(~7))
++                             ? _mm256_permutevar8x32_ps(_mm256_loadu_ps(adj), r)
++                             : _mm256_i32gather_ps(adj, r, 4);
+ 
+         _mm256_storeu_si256((__m256i *) ix, _mm256_cvttps_epi32(_mm256_add_ps(x, a)));
+         xr += 8;
+@@ -90,4 +92,60 @@ quantize_lines_xrpow_avx2(unsigned int l, FLOAT istep, const FLOAT * xr, int *ix
+     }
+ }
+ 
++/**
++ * @internal
++ * @brief Reconstruct four magnitudes from 8 register entries.
++ * @param x Scaled magnitudes. Both indices must fit the short table.
++ * @param adj Rounding adjustments.
++ * @param recon Reconstruction values multiplied by the trial step.
++ * @return Four positive or zero reconstructed magnitudes.
++ */
++static inline AVX2_FUNCTION __m128
++reconstruct4_avx2(__m128 x, __m256 adj, __m256 recon)
++{
++    __m256i const index = _mm256_castsi128_si256(_mm_cvttps_epi32(x));
++    __m128 const a = _mm256_castps256_ps128(_mm256_permutevar8x32_ps(adj, index));
++    __m256i const code = _mm256_castsi128_si256(_mm_cvttps_epi32(_mm_add_ps(x, a)));
++    return _mm256_castps256_ps128(_mm256_permutevar8x32_ps(recon, code));
++}
++
++/**
++ * @internal
++ * @brief Calculate band noise with 8-entry tables and the SSE2 reduction.
++ * @param xr,xr34 Spectral values and their absolute magnitudes to the 3/4 power.
++ * @param bw Number of spectral lines.
++ * @param sfpow,sfpow34 Reconstruction and quantization scales.
++ * @param adj,pw43 Adjustment and power tables, including index zero.
++ * @return Sum of squared errors.
++ */
++AVX2_FUNCTION FLOAT
++calc_sfb_noise_x34_avx2(const FLOAT *xr, const FLOAT *xr34, unsigned int bw, FLOAT sfpow,
++                        FLOAT sfpow34, const FLOAT *adj, const FLOAT *pw43)
++{
++    __m128 const abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
++    __m128 const scale = _mm_set1_ps(sfpow34);
++    __m256 const step = _mm256_set1_ps(sfpow);
++    __m256 const adjustment = _mm256_loadu_ps(adj);
++    __m256 const recon = _mm256_mul_ps(step, _mm256_loadu_ps(pw43));
++    __m128 acc = _mm_setzero_ps();
++
++    for (; bw >= 4; bw -= 4) {
++        __m128 const x = _mm_mul_ps(_mm_loadu_ps(xr34), scale);
++        __m128 const p = reconstruct4_avx2(x, adjustment, recon);
++        __m128 const d = _mm_sub_ps(_mm_and_ps(_mm_loadu_ps(xr), abs_mask), p);
++        acc = _mm_add_ss(acc, hsum_pinned_sse2(_mm_mul_ps(d, d)));
++        xr += 4;
++        xr34 += 4;
++    }
++    if (bw) {
++        __m128i const keep = _mm_cmpgt_epi32(_mm_set1_epi32((int)bw), _mm_setr_epi32(0, 1, 2, 3));
++        __m128 const x = _mm_mul_ps(_mm_maskload_ps(xr34, keep), scale);
++        __m128 const p = reconstruct4_avx2(x, adjustment, recon);
++        __m128 const mag = _mm_and_ps(_mm_maskload_ps(xr, keep), abs_mask);
++        __m128 const d = _mm_and_ps(_mm_sub_ps(mag, p), _mm_castsi128_ps(keep));
++        acc = _mm_add_ss(acc, hsum_pinned_sse2(_mm_mul_ps(d, d)));
++    }
++    return _mm_cvtss_f32(acc);
++}
++
+ #endif /* HAVE_AVX2_INTRINSICS */
+diff --git a/libmp3lame/vector/avx512_quantize_lines.c b/libmp3lame/vector/avx512_quantize_lines.c
+index 01bd93c..c39f35c 100644
+--- a/libmp3lame/vector/avx512_quantize_lines.c
++++ b/libmp3lame/vector/avx512_quantize_lines.c
+@@ -27,9 +27,8 @@
+  */
+ 
+ /*
+- *  Sixteen values per pass, and the gather stays as wide as the arithmetic:
+- *  the table is thirty-two-bit floats and the indices are thirty-two-bit, so
+- *  every lane of it is used.
++ *  A permutation of two registers selects from the first 32 adjustments.
++ *  If any lane needs a later entry, the gather reads the full table.
+  *
+  *  What this tier adds over the narrower ones is not only the width - it is
+  *  that the leftovers need no separate code.  The mask registers make a short
+@@ -61,6 +60,7 @@
+ #ifdef HAVE_AVX512_INTRINSICS
+ 
+ #include <immintrin.h>
++# include "xmm_quant_kernel.h"
+ 
+ AVX512_FUNCTION void
+ quantize_lines_xrpow_avx512(unsigned int l, FLOAT istep, const FLOAT * xr, int *ix,
+@@ -78,7 +78,10 @@ quantize_lines_xrpow_avx512(unsigned int l, FLOAT istep, const FLOAT * xr, int *
+     for (; i + 16 <= n; i += 16) {
+         __m512 const x = _mm512_mul_ps(_mm512_loadu_ps(xr + i), vistep);
+         __m512i const r = _mm512_cvttps_epi32(x);
+-        __m512 const a = _mm512_i32gather_ps(r, adj, 4);
++        __m512 const a =
++            _mm512_cmplt_epu32_mask(r, _mm512_set1_epi32(32)) == 0xffffu
++                ? _mm512_permutex2var_ps(_mm512_loadu_ps(adj), r, _mm512_loadu_ps(adj + 16))
++                : _mm512_i32gather_ps(r, adj, 4);
+ 
+         _mm512_storeu_si512((void *) (ix + i),
+                             _mm512_cvttps_epi32(_mm512_add_ps(x, a)));
+@@ -94,4 +97,62 @@ quantize_lines_xrpow_avx512(unsigned int l, FLOAT istep, const FLOAT * xr, int *
+     }
+ }
+ 
++/**
++ * @internal
++ * @brief Reconstruct four magnitudes from 32 register entries.
++ * @param x Scaled magnitudes. Both indices must fit the short table.
++ * @param adj0,adj1 Rounding adjustments.
++ * @param recon0,recon1 Reconstruction values multiplied by the trial step.
++ * @return Four positive or zero reconstructed magnitudes.
++ */
++static inline AVX512_FUNCTION __m128
++reconstruct4_avx512(__m128 x, __m512 adj0, __m512 adj1, __m512 recon0, __m512 recon1)
++{
++    __m512i const index = _mm512_castsi128_si512(_mm_cvttps_epi32(x));
++    __m128 const a = _mm512_castps512_ps128(_mm512_permutex2var_ps(adj0, index, adj1));
++    __m512i const code = _mm512_castsi128_si512(_mm_cvttps_epi32(_mm_add_ps(x, a)));
++    return _mm512_castps512_ps128(_mm512_permutex2var_ps(recon0, code, recon1));
++}
++
++/**
++ * @internal
++ * @brief Calculate band noise with 32-entry tables and the SSE2 reduction.
++ * @param xr,xr34 Spectral values and their absolute magnitudes to the 3/4 power.
++ * @param bw Number of spectral lines.
++ * @param sfpow,sfpow34 Reconstruction and quantization scales.
++ * @param adj,pw43 Adjustment and power tables, including index zero.
++ * @return Sum of squared errors.
++ */
++AVX512_FUNCTION FLOAT
++calc_sfb_noise_x34_avx512(const FLOAT *xr, const FLOAT *xr34, unsigned int bw, FLOAT sfpow,
++                          FLOAT sfpow34, const FLOAT *adj, const FLOAT *pw43)
++{
++    __m128 const abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
++    __m128 const scale = _mm_set1_ps(sfpow34);
++    __m512 const step = _mm512_set1_ps(sfpow);
++    __m512 const adj0 = _mm512_loadu_ps(adj);
++    __m512 const adj1 = _mm512_loadu_ps(adj + 16);
++    __m512 const recon0 = _mm512_mul_ps(step, _mm512_loadu_ps(pw43));
++    __m512 const recon1 = _mm512_mul_ps(step, _mm512_loadu_ps(pw43 + 16));
++    __m128 acc = _mm_setzero_ps();
++
++    for (; bw >= 4; bw -= 4) {
++        __m128 const x = _mm_mul_ps(_mm_loadu_ps(xr34), scale);
++        __m128 const p = reconstruct4_avx512(x, adj0, adj1, recon0, recon1);
++        __m128 const d = _mm_sub_ps(_mm_and_ps(_mm_loadu_ps(xr), abs_mask), p);
++        acc = _mm_add_ss(acc, hsum_pinned_sse2(_mm_mul_ps(d, d)));
++        xr += 4;
++        xr34 += 4;
++    }
++    if (bw) {
++        __m128i const keep = _mm_cmpgt_epi32(_mm_set1_epi32((int)bw), _mm_setr_epi32(0, 1, 2, 3));
++        __m128 const x = _mm_mul_ps(_mm_maskload_ps(xr34, keep), scale);
++        __m128 const p = reconstruct4_avx512(x, adj0, adj1, recon0, recon1);
++        __m128 const mag = _mm_and_ps(_mm_maskload_ps(xr, keep), abs_mask);
++        __m128 const d = _mm_and_ps(_mm_sub_ps(mag, p), _mm_castsi128_ps(keep));
++        acc = _mm_add_ss(acc, hsum_pinned_sse2(_mm_mul_ps(d, d)));
++    }
++    return _mm_cvtss_f32(acc);
++}
++
+ #endif /* HAVE_AVX512_INTRINSICS */
+diff --git a/libmp3lame/vector/lame_intrin.h b/libmp3lame/vector/lame_intrin.h
+index 1e77cef..3f675dc 100644
+--- a/libmp3lame/vector/lame_intrin.h
++++ b/libmp3lame/vector/lame_intrin.h
+@@ -74,9 +74,8 @@ fht_SSE2(FLOAT* , int);
+  */
+ 
+ /* The largest value in the region - exactly, as long as that is at most
+- * IXMAX_VAL, and some larger number otherwise.  The vector form compares
+- * sixteen bits at a time and so cannot tell 40000 from 32767, which is the
+- * whole reason it is quick; the only caller asks "<= 15", "> IXMAX_VAL" and
++ * IXMAX_VAL, and some larger number otherwise.  Both vector forms narrow
++ * to sixteen bits for the final reduction. The caller asks "<= 15", "> IXMAX_VAL" and
+  * a linbits bucket, and 32767 answers all three the way the true value
+  * would.  A wider caller would need a different routine, hence the assertion
+  * on IXMAX_VAL where these are used.
+@@ -87,6 +86,13 @@ ix_max_sse2(const int *ix, const int *end);
+ int
+ ix_max_avx2(const int *ix, const int *end);
+ 
++/* Table 32 needs at most 144 * 10 bits per granule, so its sum stays
++ * in 11 bits. Table 33 needs at most 16 bits per two quadruples, so
++ * each packed lookup fits in uint16_t. Accumulate in uint32_t. */
++enum { COUNT1_SHIFT = 11 };
++
++int count1_avx2(const int *ix, int n, const uint16_t *lengths, int *end, int *bits32, int *bits33);
++
+ /* Sums largetbl[] over the region's pairs and reports how many values had to
+  * be clamped to 15.  The linbits each clamp costs are the caller's to add:
+  * it is the caller that knows the two candidate tables.
+@@ -124,8 +130,9 @@ count_bit_noESC_from3_sse2(const int *ix, const int *end, int xlen,
+  *  one cannot move the output.
+  *
+  *  Two things a caller owes them.  First, every xr[i] * istep must land in
+- *  [0, PRECALC_SIZE) once truncated, because that is the subscript handed to
+- *  adj[]; the truncating convert answers out-of-range input with
++ *  [0, PRECALC_SIZE) once truncated. Pass the full adj[PRECALC_SIZE] table,
++ *  since the wide loops can load its first 8 or 32 entries at once.
++ *  The truncating convert answers out-of-range input with
+  *  INT_MIN where C leaves it undefined, so the two forms agree only inside
+  *  the range.  count_bits() establishes this by rejecting a granule whose
+  *  xrpow_max exceeds IXMAX_VAL/istep before it ever gets here.  Second, l is
+@@ -160,15 +167,22 @@ quantize_lines_xrpow_avx512(unsigned int l, FLOAT istep, const FLOAT *xr, int *i
+  *  bitstream-identity one.  bw is the band width in values; adj is adj43[] and
+  *  pw43 is pow43[].
+  *
+- *  SSE2 only, and it is the widest form this routine carries on any
+- *  architecture: neither an AVX2 nor an AVX-512 tier repaid itself here, both
+- *  having been written and measured - see @ref vector_dispatch for the numbers
+- *  and for why the width buys so little on this shape.
++ *  The short-table versions keep the same four-element reduction. The
++ *  caller must bound BOTH indices, before and after the adjustment, to
++ *  [0,8) for AVX2 or [0,32) for AVX-512. The extra lanes are table space.
+  */
+ FLOAT
+ calc_sfb_noise_x34_sse2(const FLOAT *xr, const FLOAT *xr34, unsigned int bw,
+                         FLOAT sfpow, FLOAT sfpow34, const FLOAT *adj,
+                         const FLOAT *pw43);
+ 
++FLOAT
++calc_sfb_noise_x34_avx2(const FLOAT *xr, const FLOAT *xr34, unsigned int bw, FLOAT sfpow,
++                        FLOAT sfpow34, const FLOAT *adj, const FLOAT *pw43);
++
++FLOAT
++calc_sfb_noise_x34_avx512(const FLOAT *xr, const FLOAT *xr34, unsigned int bw, FLOAT sfpow,
++                          FLOAT sfpow34, const FLOAT *adj, const FLOAT *pw43);
++
+ 
+ #endif
+diff --git a/libmp3lame/vector/xmm_calc_sfb_noise.c b/libmp3lame/vector/xmm_calc_sfb_noise.c
+index 46afa81..caf4e1d 100644
+--- a/libmp3lame/vector/xmm_calc_sfb_noise.c
++++ b/libmp3lame/vector/xmm_calc_sfb_noise.c
+@@ -77,21 +77,6 @@ noise_block_sse2(__m128i l3, __m128 vsfpow, __m128 absxr, const FLOAT * const pw
+     return _mm_sub_ps(absxr, _mm_mul_ps(vsfpow, p));
+ }
+ 
+-/* (s0+s2)+(s1+s3), the pinned association, in lane 0.  Kept in a register and
+-   accumulated with _mm_add_ss rather than reduced to a scalar and added with C's
+-   +=, because -ffast-math reassociates a scalar float accumulator - and does it
+-   differently in the SSE2 and AVX2 translation units, which would make the two
+-   tiers' output differ per CPU.  An add_ss chain it leaves in the order written,
+-   so the association is pinned by the source, not by a compiler flag (which
+-   would also touch the FFT butterflies sharing this library). */
+-static SSE_FUNCTION __m128
+-hsum_pinned_sse2(__m128 sq)
+-{
+-    __m128 const lo = _mm_add_ps(sq, _mm_movehl_ps(sq, sq));  /* {s0+s2, s1+s3, ..} */
+-
+-    return _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, _MM_SHUFFLE(1, 1, 1, 1)));
+-}
+-
+ SSE_FUNCTION FLOAT
+ calc_sfb_noise_x34_sse2(const FLOAT * xr, const FLOAT * xr34, unsigned int bw,
+                         FLOAT sfpow, FLOAT sfpow34, const FLOAT * const adj,
+diff --git a/libmp3lame/vector/xmm_quant_kernel.h b/libmp3lame/vector/xmm_quant_kernel.h
+index 3b01cab..ac26979 100644
+--- a/libmp3lame/vector/xmm_quant_kernel.h
++++ b/libmp3lame/vector/xmm_quant_kernel.h
+@@ -38,6 +38,20 @@
+ #include "machine.h"
+ #include "lame_intrin.h"
+ 
++/**
++ * @internal
++ * @brief Combine four squared errors in the same order on every vector path.
++ * @param sq Squared errors for one block.
++ * @return (s0 + s2) + (s1 + s3) in the low lane. Keep the running sum in
++ *         that lane with _mm_add_ss to match the SSE2 loop.
++ */
++static inline SSE_FUNCTION __m128
++hsum_pinned_sse2(__m128 sq)
++{
++    __m128 const lo = _mm_add_ps(sq, _mm_movehl_ps(sq, sq));
++    return _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, _MM_SHUFFLE(1, 1, 1, 1)));
++}
++
+ /**
+  * \internal
+  * \brief Quantizes one pair of values in scalar code: multiply, truncate,
+diff --git a/maintainer/abicheck.sh b/maintainer/abicheck.sh
+index 47309f1..ee47c00 100755
+--- a/maintainer/abicheck.sh
++++ b/maintainer/abicheck.sh
+@@ -207,9 +207,15 @@ read_exports() {
+ 					awk '/ordinal[[:space:]]+hint/ { on = 1; next }
+ 					     on && NF >= 4 && $1 ~ /^[0-9]+$/ { print $NF }'
+ 			else
+-				# binutils reports the same table as "[N] name".
++				# GNU objdump also prints bracketed indices in the address
++				# table. Read only the name table, with or without hints.
++				# LLVM prints the ordinal, RVA and name instead.
+ 				objdump -p "$lib" |
+-					awk '/^\[[[:space:]]*[0-9]+\]/ { print $NF }'
++					awk '/^[[:space:]]*\[Ordinal\/Name Pointer\] Table/ { gnu = 1; next }
++					     $1 == "Ordinal" && $2 == "RVA" && $3 == "Name" { llvm = 1; next }
++					     NF == 0 { gnu = llvm = 0 }
++					     gnu && /^[[:space:]]*\[[[:space:]]*[0-9]+\]/ { print $NF }
++					     llvm && NF >= 3 && $1 ~ /^[0-9]+$/ && $2 ~ /^0x/ { print $3 }'
+ 			fi
+ 			;;
+ 	esac | drop_linker_symbols | sed '/^$/d' | sort -u
+diff --git a/misc/Makefile.am b/misc/Makefile.am
+index a32fcfa..5eded29 100644
+--- a/misc/Makefile.am
++++ b/misc/Makefile.am
+@@ -14,6 +14,7 @@ CLEANFILES = $(EXTRA_PROGRAMS)
+ 
+ EXTRA_SCRIPTS = \
+ 	auenc \
++	lame_batch.py \
+ 	lameid3.pl \
+ 	mugeco.sh \
+ 	mlame \
+@@ -24,7 +25,8 @@ EXTRA_DIST = \
+ 	Lame.vbs \
+ 	lameGUI.html \
+ 	lame4dos.bat \
+-	mlame_corr.c
++	mlame_corr.c \
++	test_lame_batch.py
+ 
+ abx_SOURCES = abx.c
+ 
+diff --git a/misc/Makefile.in b/misc/Makefile.in
+index 40c5847..ecd8995 100644
+--- a/misc/Makefile.in
++++ b/misc/Makefile.in
+@@ -369,6 +369,7 @@ AM_CPPFLAGS = @LAME_CPPFLAGS@
+ CLEANFILES = $(EXTRA_PROGRAMS)
+ EXTRA_SCRIPTS = \
+ 	auenc \
++	lame_batch.py \
+ 	lameid3.pl \
+ 	mugeco.sh \
+ 	mlame \
+@@ -379,7 +380,8 @@ EXTRA_DIST = \
+ 	Lame.vbs \
+ 	lameGUI.html \
+ 	lame4dos.bat \
+-	mlame_corr.c
++	mlame_corr.c \
++	test_lame_batch.py
+ 
+ abx_SOURCES = abx.c
+ ath_SOURCES = ath.c
+diff --git a/test/lametest.py b/test/lametest.py
+index 998ab63..3f6f636 100755
+--- a/test/lametest.py
++++ b/test/lametest.py
+@@ -8,8 +8,10 @@
+ import getopt
+ import os
+ import shlex
++import shutil
+ import subprocess
+ import sys
++import tempfile
+ 
+ 
+ def usage(mesg):
+@@ -29,43 +31,46 @@ def usage(mesg):
+     print("options:")
+     print("   -w   convert mp3's to wav's before comparison")
+ 
+-    sys.exit(0)
++    sys.exit(2)
+ 
+ 
+-def run(argv):
+-    """Run a command, returning True when it succeeded."""
++def run(argv, output_file):
++    """Publish fresh output only after a successful encode or decode."""
+     try:
+-        return subprocess.call(argv) == 0
++        directory = os.path.dirname(os.path.abspath(output_file))
++        with tempfile.TemporaryDirectory(dir=directory) as work:
++            target = os.path.join(work, "out" + os.path.splitext(output_file)[1])
++            status = subprocess.call(argv + [target])
++            if status != 0:
++                print("%s exited %d producing %s" % (argv[0], status, output_file))
++                return False
++            if os.path.getsize(target) == 0:
++                print("Empty output for " + output_file)
++                return False
++            os.replace(target, output_file)
++            return True
+     except OSError as err:
+-        print("cannot run %s: %s" % (argv[0], err))
++        print("Cannot produce %s: %s" % (output_file, err))
+         return False
+ 
+ 
+-def read_file(name):
+-    """The contents of a file, or None when it cannot be read."""
+-    try:
+-        with open(name, "rb") as f:
+-            return f.read()
+-    except OSError:
+-        return None
+-
+-
+ def fdiff(name1, name2):
+-    """Count the bytes two files differ in, and the size of the larger one.
+-
+-    A file that cannot be read gives a count of -1.
+-    """
+-    data1 = read_file(name1)
+-    data2 = read_file(name2)
+-    if data1 is None or data2 is None:
+-        return (-1, 0)
+-
+-    # Bytes that differ where both files have one, plus the tail of the longer
+-    # file, which differs by being there at all.
+-    common = min(len(data1), len(data2))
+-    diff = sum(1 for i in range(common) if data1[i] != data2[i])
+-    diff += abs(len(data1) - len(data2))
+-    return (diff, max(len(data1), len(data2)))
++    """Return the number of differing bytes and the larger file size."""
++    diff = size = 0
++    try:
++        with open(name1, "rb") as first, open(name2, "rb") as second:
++            while True:
++                a = first.read(65536)
++                b = second.read(65536)
++                if not a and not b:
++                    return diff, size
++                size += max(len(a), len(b))
++                if a != b:
++                    diff += abs(len(a) - len(b))
++                    diff += sum(x != y for x, y in zip(a, b))
++    except OSError as err:
++        print(err)
++        return -1, 0
+ 
+ 
+ def compare(name1, name2, decoder):
+@@ -76,7 +81,8 @@ def compare(name1, name2, decoder):
+     if decoder:
+         print("converting mp3 to wav for comparison...")
+         for name in (name1, name2):
+-            run([decoder, "--quiet", "--mp3input", "--decode", name])
++            if not run([decoder, "--quiet", "--mp3input", "--decode", name], name + ".wav"):
++                return 0
+         name1 = name1 + ".wav"
+         name2 = name2 + ".wav"
+ 
+@@ -97,23 +103,9 @@ def compare(name1, name2, decoder):
+ 
+ def encode(lame, options, input_file, output_file):
+     """Encode input_file to output_file, replacing any previous output."""
+-    try:
+-        os.remove(output_file)
+-    except OSError:
+-        pass
+-    argv = [lame, "--quiet"] + shlex.split(options) + [input_file, output_file]
+-    print(" ".join(argv))
+-    run(argv)
+-
+-
+-def find_executable(name):
+-    """Whether name can be run, either as given or from PATH."""
+-    if os.path.isfile(name):
+-        return os.access(name, os.X_OK)
+-    for directory in os.environ.get("PATH", "").split(os.pathsep) + [os.curdir]:
+-        if os.access(os.path.join(directory, name), os.X_OK):
+-            return True
+-    return False
++    argv = [lame, "--quiet"] + shlex.split(options) + [input_file]
++    print(" ".join(argv + [output_file]))
++    return run(argv, output_file)
+ 
+ 
+ def main():
+@@ -123,12 +115,12 @@ def main():
+         usage("ERROR: " + str(val))
+ 
+     decode = False
+-    lame2 = "none"
++    make_ref = False
+     for opt in optlist:
+         if opt[0] == "-w":
+             decode = True
+         elif opt[0] == "-m":
+-            lame2 = "makeref"
++            make_ref = True
+             print(os.linesep + "Generating reference output")
+ 
+     if len(args) < 3:
+@@ -136,32 +128,28 @@ def main():
+     if len(args) > 4:
+         usage("Too many arguments.")
+ 
+-    if lame2 == "makeref":
+-        if len(args) != 3:
+-            usage("Too many arguments for -r/-m mode.")
+-    elif len(args) == 3:
+-        lame2 = "ref"
++    if make_ref and len(args) != 3:
++        usage("Too many arguments for -m mode.")
+ 
+     options_file = os.path.normpath(os.path.expanduser(args[0]))
+     input_file = os.path.normpath(os.path.expanduser(args[1]))
+-    lame1 = os.path.normpath(os.path.expanduser(args[2]))
+-    if len(args) >= 4:
+-        lame2 = os.path.normpath(os.path.expanduser(args[3]))
++    lame1 = os.path.expanduser(args[2])
++    lame2 = os.path.expanduser(args[3]) if len(args) == 4 else None
+ 
+     if not os.access(options_file, os.R_OK):
+         usage(options_file + " not readable")
+     if not os.access(input_file, os.R_OK):
+         usage(input_file + " not readable")
+-    if not find_executable(lame1):
++    if not shutil.which(lame1):
+         usage(lame1 + " is not executable")
+-    if lame2 not in ("ref", "makeref") and not find_executable(lame2):
++    if lame2 is not None and not shutil.which(lame2):
+         usage(lame2 + " is not executable")
+ 
+     # Decoding back to wav uses the encoder under test, so that the comparison
+     # does not depend on whichever lame happens to be installed.
+     decoder = lame1 if decode else None
+ 
+-    basename = input_file.replace(".wav", "") + "." + os.path.basename(options_file)
++    basename = os.path.splitext(input_file)[0] + "." + os.path.basename(options_file)
+ 
+     num_ok = 0
+     n = 0
+@@ -175,33 +163,37 @@ def main():
+             name2 = "%s.%dref.mp3" % (basename, n)
+ 
+             print()
+-            if lame2 == "ref":
++            if lame2 is None and not make_ref:
+                 print("executable:      ", lame1)
+                 print("options:         ", line)
+                 print("input:           ", input_file)
+                 print("reference output:", name2)
+-                encode(lame1, line, input_file, name1)
+-                num_ok += compare(name1, name2, decoder)
+-            elif lame2 == "makeref":
++                if encode(lame1, line, input_file, name1):
++                    num_ok += compare(name1, name2, decoder)
++            elif make_ref:
+                 print("executable: ", lame1)
+                 print("options:    ", line)
+                 print("input:      ", input_file)
+                 print("output:     ", name2)
+-                encode(lame1, line, input_file, name2)
++                num_ok += encode(lame1, line, input_file, name2)
+             else:
+                 print("executable:  ", lame1)
+                 print("executable2: ", lame2)
+                 print("options:     ", line)
+                 print("input:       ", input_file)
+-                encode(lame1, line, input_file, name1)
+-                encode(lame2, line, input_file, name2)
+-                num_ok += compare(name1, name2, decoder)
+-
+-    if lame2 != "makeref":
++                # A two-build comparison must leave the stored reference alone.
++                name2 = "%s.%dother.mp3" % (basename, n)
++                if (encode(lame1, line, input_file, name1)
++                        and encode(lame2, line, input_file, name2)):
++                    num_ok += compare(name1, name2, decoder)
++
++    if not n:
++        print("No tests in " + options_file)
++        return 1
++    if not make_ref:
+         print(os.linesep + "Number of tests which passed: ", num_ok)
+         print("Number of tests which failed: ", n - num_ok)
+-        return 0 if num_ok == n else 1
+-    return 0
++    return 0 if num_ok == n else 1
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/test/unit/Makefile.am b/test/unit/Makefile.am
+index dc55d75..6d198aa 100644
+--- a/test/unit/Makefile.am
++++ b/test/unit/Makefile.am
+@@ -51,6 +51,7 @@ endif
+ TESTS = $(check_PROGRAMS)
+ 
+ TESTS += test_pkgconfig.sh
++TESTS += test_abi_exports.sh
+ 
+ # The frontend's exit status on a failed read, its rejection of
+ # --swap-channel for a mono input, the range --preset names in its error
+@@ -77,6 +78,7 @@ TESTS += test_preserve_modtime.sh
+ TESTS += test_output_complete.sh
+ TESTS += test_replaygain_pad_max.sh
+ TESTS += test_short_mp3.sh
++TESTS += test_lametest.sh
+ TESTS += test_albumart_pipe.sh
+ endif
+ # The exit status of mp3rtp. It skips where mp3rtp is not built.
+@@ -539,9 +541,7 @@ if WITH_AVX512
+ test_quantize_lines_vector_LDADD += $(top_builddir)/libmp3lame/vector/liblamevectoravx512.la
+ endif
+ 
+-# The VBR scalefactor-band noise gets the same arrangement, minus the AVX-512
+-# library: that routine was measured on hardware that has AVX-512, found to cost
+-# time, and removed. See @ref vector_dispatch.
++# Compare both short-table VBR noise routines with the SSE2 reduction.
+ test_calc_sfb_noise_vector_SOURCES = test_calc_sfb_noise_vector.c
+ test_calc_sfb_noise_vector_CPPFLAGS = $(AM_CPPFLAGS) $(CMOCKA_CFLAGS) \
+ 	-I$(top_srcdir)/libmp3lame \
+@@ -637,11 +637,11 @@ EXTRA_DIST += test_unused.h test_fixture.h test_mem.h test_esc_cases.h \
+ # Likewise the pkg-config test: it is a TESTS entry rather than a _SOURCES
+ # file, and it is inside the --enable-unit-tests conditional, so neither route
+ # would put it in the tarball on its own.
+-EXTRA_DIST += test_pkgconfig.sh
++EXTRA_DIST += test_pkgconfig.sh test_abi_exports.sh
+ 
+ # And the frontend tests, for the same two reasons.
+ EXTRA_DIST += test_exit_status.sh test_swap_channel.sh test_pipe_length.sh test_mp3rtp_status.sh \
+ 	test_preset_range.sh test_nogap_files.sh test_brhist_cbr.sh \
+ 	test_nogap_failures.sh test_decode_swap.sh test_preserve_modtime.sh \
+ 	test_output_complete.sh test_replaygain_pad_max.sh test_short_mp3.sh \
+-	test_albumart_pipe.sh
++	test_albumart_pipe.sh test_lametest.sh
+diff --git a/test/unit/Makefile.in b/test/unit/Makefile.in
+index 968c094..c7bef34 100644
+--- a/test/unit/Makefile.in
++++ b/test/unit/Makefile.in
+@@ -163,6 +163,7 @@ host_triplet = @host@
+ @ENABLE_UNIT_TESTS_TRUE@@WITH_LAME_FRONTEND_TRUE@	test_output_complete.sh \
+ @ENABLE_UNIT_TESTS_TRUE@@WITH_LAME_FRONTEND_TRUE@	test_replaygain_pad_max.sh \
+ @ENABLE_UNIT_TESTS_TRUE@@WITH_LAME_FRONTEND_TRUE@	test_short_mp3.sh \
++@ENABLE_UNIT_TESTS_TRUE@@WITH_LAME_FRONTEND_TRUE@	test_lametest.sh \
+ @ENABLE_UNIT_TESTS_TRUE@@WITH_LAME_FRONTEND_TRUE@	test_albumart_pipe.sh
+ # The exit status of mp3rtp. It skips where mp3rtp is not built.
+ @ENABLE_UNIT_TESTS_TRUE@@HAVE_SOCKETS_TRUE@am__append_5 = test_mp3rtp_status.sh
+@@ -1088,7 +1089,7 @@ AM_CPPFLAGS = @LAME_CPPFLAGS@
+ TEST_EXTENSIONS = .sh
+ SH_LOG_COMPILER = $(SHELL)
+ @ENABLE_UNIT_TESTS_TRUE@TESTS = $(check_PROGRAMS) test_pkgconfig.sh \
+-@ENABLE_UNIT_TESTS_TRUE@	$(am__append_4) $(am__append_5)
++@ENABLE_UNIT_TESTS_TRUE@	test_abi_exports.sh $(am__append_4) $(am__append_5)
+ 
+ # Every test here links libmp3lame, and every one of them has to load the copy
+ # this build just produced - not one the host happens to have installed. That
+@@ -1600,9 +1601,7 @@ SH_LOG_COMPILER = $(SHELL)
+ @ENABLE_UNIT_TESTS_TRUE@@WITH_XMM_TRUE@	-lm $(am__append_8) \
+ @ENABLE_UNIT_TESTS_TRUE@@WITH_XMM_TRUE@	$(am__append_9)
+ 
+-# The VBR scalefactor-band noise gets the same arrangement, minus the AVX-512
+-# library: that routine was measured on hardware that has AVX-512, found to cost
+-# time, and removed. See @ref vector_dispatch.
++# Compare both short-table VBR noise routines with the SSE2 reduction.
+ @ENABLE_UNIT_TESTS_TRUE@@WITH_XMM_TRUE@test_calc_sfb_noise_vector_SOURCES = test_calc_sfb_noise_vector.c
+ @ENABLE_UNIT_TESTS_TRUE@@WITH_XMM_TRUE@test_calc_sfb_noise_vector_CPPFLAGS = $(AM_CPPFLAGS) $(CMOCKA_CFLAGS) \
+ @ENABLE_UNIT_TESTS_TRUE@@WITH_XMM_TRUE@	-I$(top_srcdir)/libmp3lame \
+@@ -1695,13 +1694,13 @@ EXTRA_DIST = test_choose_table_vector.c test_quantize_lines_vector.c \
+ 	test_calc_sfb_noise_vector.c test_choose_table_neon.c \
+ 	test_rtp_socket.c test_unused.h test_fixture.h test_mem.h \
+ 	test_esc_cases.h test_cpu_probe.h test_bytes.h test_report.h \
+-	test_float_bits.h test_encode.h test_pkgconfig.sh \
++	test_float_bits.h test_encode.h test_pkgconfig.sh test_abi_exports.sh \
+ 	test_exit_status.sh test_swap_channel.sh test_pipe_length.sh \
+ 	test_mp3rtp_status.sh test_preset_range.sh test_nogap_files.sh \
+ 	test_brhist_cbr.sh test_nogap_failures.sh test_decode_swap.sh \
+ 	test_preserve_modtime.sh test_output_complete.sh \
+ 	test_replaygain_pad_max.sh test_short_mp3.sh \
+-	test_albumart_pipe.sh
++	test_albumart_pipe.sh test_lametest.sh
+ all: all-am
+ 
+ .SUFFIXES:
+diff --git a/test/unit/test_calc_sfb_noise_vector.c b/test/unit/test_calc_sfb_noise_vector.c
+index f914852..726e489 100644
+--- a/test/unit/test_calc_sfb_noise_vector.c
++++ b/test/unit/test_calc_sfb_noise_vector.c
+@@ -6,8 +6,8 @@
+  * calc_sfb_noise_x34 returns one number: a sum of squared quantization
+  * errors. So there is no output array to compare, as in the quantize_lines
+  * test. The sum is a floating-point reduction. Its last bit depends on the
+- * order of the additions. This routine has a single vector tier (SSE2). The
+- * wider tiers give no gain here. See @ref vector_dispatch.
++ * order of the additions. Short-table lookups must give the same float as
++ * the SSE2 implementation, including on bands with a partial final block.
+  *
+  * The SSE2 tier must match a reference to within float rounding. The
+  * reference sums in double. So the order of its additions hardly matters,
+@@ -43,6 +43,7 @@
+ #include "util.h"
+ #include "quantize_pvt.h"
+ #include "vector/lame_intrin.h"
++#include "test_cpu_probe.h"
+ 
+ #define MAX_BW 576
+ 
+@@ -181,6 +182,59 @@ test_reference_can_disagree(LAME_UNUSED void **state)
+     }
+ }
+ 
++#if defined(LAME_SSE2_BASELINE_MATH) &&                                                            \
++    (defined(HAVE_AVX2_INTRINSICS) || defined(HAVE_AVX512_INTRINSICS))
++typedef FLOAT (*noise_function)(const FLOAT *, const FLOAT *, unsigned int, FLOAT, FLOAT,
++                                const FLOAT *, const FLOAT *);
++
++/**
++ * @brief Compare all supported indices and every band length with SSE2.
++ * @param fn Noise function using register lookups.
++ * @param entries Number of adjustments and reconstruction values in registers.
++ */
++static void
++check_short_table(noise_function fn, int entries)
++{
++    FLOAT xr[MAX_BW], xr34[MAX_BW];
++    for (int i = 0; i < MAX_BW; ++i) {
++        int const k = (i * 13) % entries;
++        /* Exercise both sides of a quantizer boundary and the last legal index. */
++        FLOAT const midpoint = (k + 1) - adj_t[k];
++        xr34[i] = k + 1 == entries ? (FLOAT)k : nextafterf(midpoint, i & 4 ? 0.f : FLOAT_MAX);
++        xr[i] = ((i & 1) ? -1.f : 1.f) * (FLOAT)((i * 7) % 43) / 7.f;
++    }
++    for (unsigned int bw = 0; bw <= MAX_BW; ++bw) {
++        FLOAT const expected = calc_sfb_noise_x34_sse2(xr, xr34, bw, 0.85f, 1.f, adj_t, pw43_t);
++        FLOAT const actual = fn(xr, xr34, bw, 0.85f, 1.f, adj_t, pw43_t);
++        assert_memory_equal(&expected, &actual, sizeof(actual));
++    }
++}
++
++/**
++ * @brief Exercise every short-table path the processor can run.
++ * @param state Unused CMocka fixture.
++ */
++static void
++test_short_tables(LAME_UNUSED void **state)
++{
++    int tested = 0;
++# if defined(HAVE_AVX2_INTRINSICS)
++    if (have_avx2()) {
++        check_short_table(calc_sfb_noise_x34_avx2, 8);
++        ++tested;
++    }
++# endif
++# if defined(HAVE_AVX512_INTRINSICS)
++    if (have_avx512()) {
++        check_short_table(calc_sfb_noise_x34_avx512, 32);
++        ++tested;
++    }
++# endif
++    if (!tested)
++        skip();
++}
++#endif
++
+ int
+ main(void)
+ {
+@@ -189,6 +243,10 @@ main(void)
+         cmocka_unit_test(test_index_boundaries),
+         cmocka_unit_test(test_all_zero),
+         cmocka_unit_test(test_reference_can_disagree),
++#if defined(LAME_SSE2_BASELINE_MATH) &&                                                            \
++    (defined(HAVE_AVX2_INTRINSICS) || defined(HAVE_AVX512_INTRINSICS))
++        cmocka_unit_test(test_short_tables),
++#endif
+     };
+     tables_init();
+     return cmocka_run_group_tests(tests, NULL, NULL);
+diff --git a/test/unit/test_choose_table_vector.c b/test/unit/test_choose_table_vector.c
+index c16f131..5f40e49 100644
+--- a/test/unit/test_choose_table_vector.c
++++ b/test/unit/test_choose_table_vector.c
+@@ -132,9 +132,8 @@ ref_from3(const int *ix, int n, int xlen, unsigned int sums[3])
+  * @brief Checks that the vector maximum agrees with a scalar maximum at every
+  *        length.
+  *
+- * The lengths run from the shortest possible region to more than two full
+- * vector blocks. So the test covers the block loop, its remainder, and the
+- * case where the block loop does not run at all.
++ * Exercise every legal length, including overlapping final blocks and
++ * regions too short to fill a single vector.
+  */
+ static void
+ test_ix_max_lengths(LAME_UNUSED void **state)
+@@ -142,7 +141,7 @@ test_ix_max_lengths(LAME_UNUSED void **state)
+     int     ix[MAX_LEN];
+     int     n;
+ 
+-    for (n = 2; n <= 80; n += 2) {
++    for (n = 2; n <= MAX_LEN; n += 2) {
+         fill_pattern(ix, n, 8000, (unsigned int) n + 1u);
+         assert_int_equal(ix_max_sse2(ix, ix + n), ref_max(ix, n));
+         if (have_avx2())
+diff --git a/test/unit/test_encode_api.c b/test/unit/test_encode_api.c
+index 3f0a81a..c537235 100644
+--- a/test/unit/test_encode_api.c
++++ b/test/unit/test_encode_api.c
+@@ -733,7 +733,8 @@ test_lametag_delay_zero_after_nogap_flush(LAME_UNUSED void **state)
+     unsigned char frame[2048];
+     lame_t  gfp = encoder_new(0, 1);
+     int     used = 0, call, n;
+-    int     delay, padding;
++    /* The tag parser leaves both fields untouched when the tag is absent. */
++    int delay = -1, padding = -1;
+     size_t  got;
+ 
+     assert_int_equal(lame_set_nogap_total(gfp, 2), 0);
+@@ -766,6 +767,7 @@ test_lametag_delay_zero_after_nogap_flush(LAME_UNUSED void **state)
+     assert_true(n >= 0);
+     got = lame_get_lametag_frame(gfp, frame, sizeof frame);
+     assert_true(got > 0);
++    delay = padding = -1;
+     assert_int_equal(mp3_lame_tag_delay_padding(frame, (long) got, &delay, &padding), 0);
+     assert_int_equal(delay, 0);
+     assert_int_equal(padding, lame_get_encoder_padding(gfp));
+diff --git a/test/unit/test_exit_status.sh b/test/unit/test_exit_status.sh
+index b5a3dbc..891f504 100644
+--- a/test/unit/test_exit_status.sh
++++ b/test/unit/test_exit_status.sh
+@@ -59,7 +59,7 @@ fi
+ size=$(wc -c < "$WORK/clean.mp3" | tr -d ' ')
+ third=$((size / 3))
+ test "$third" -gt 0 || die "test input is too small to corrupt ($size bytes)"
+-cp "$WORK/clean.mp3" "$WORK/corrupt.mp3" || die "cannot copy the test input"
++cat "$WORK/clean.mp3" >"$WORK/corrupt.mp3" || die "cannot copy the test input"
+ dd if=/dev/zero of="$WORK/corrupt.mp3" bs=1 seek="$third" count="$third" \
+    conv=notrunc >/dev/null 2>&1 || die "cannot corrupt the test input"
+ 
+diff --git a/test/unit/test_huffman_tables.c b/test/unit/test_huffman_tables.c
+index 9ee8137..0d6425a 100644
+--- a/test/unit/test_huffman_tables.c
++++ b/test/unit/test_huffman_tables.c
+@@ -37,7 +37,10 @@
+ #include "machine.h"
+ #include "encoder.h"
+ #include "util.h"
++#include "lame_global_flags.h"
++#include "quantize_pvt.h"
+ #include "tables.h"
++#include "vector/lame_intrin.h"
+ 
+ /**
+  * @brief Checks that every table the search can choose maps to a table with
+@@ -100,6 +103,114 @@ test_every_other_table_resolves_to_itself(LAME_UNUSED void **state)
+     }
+ }
+ 
++/**
++ * @brief Check the 16 cached lengths for every pair against the codebooks.
++ * @param state Unused CMocka fixture.
++ */
++static void
++test_region_lengths(LAME_UNUSED void **state)
++{
++    lame_t gf = lame_init();
++    assert_non_null(gf);
++    assert_int_equal(lame_init_params(gf), 0);
++    for (int table = 1; table <= 24; ++table) {
++        if (table == 4 || (table > 16 && table < 24))
++            continue;
++        int const slot = table == 16 ? 0 : table == 24 ? 4 : table;
++        int const width = table >= 13 ? 16 : (int)ht[table].xlen;
++        for (int x = 0; x < 16; ++x) {
++            for (int y = 0; y < 16; ++y) {
++                int const length = (x < width && y < width) ? ht[table].hlen[x * width + y] : 0;
++                assert_int_equal(gf->internal_flags->huff_lengths[x][y][slot], length);
++                assert_true(length <= 21);
++            }
++        }
++    }
++    assert_int_equal(lame_close(gf), 0);
++}
++
++/**
++ * @brief Check the bit writer's limit including signs and both escape fields.
++ * @param state Unused CMocka fixture.
++ */
++static void
++test_longest_pair(LAME_UNUSED void **state)
++{
++    unsigned int longest = 0;
++    for (int t = 1; t < 32; ++t) {
++        if (!ht[t].table)
++            continue;
++        unsigned int const width = t < 16 ? ht[t].xlen : 16;
++        unsigned int const extra = t < 16 ? 0 : ht[t].xlen;
++        for (unsigned int x = 0; x < width; ++x)
++            for (unsigned int y = 0; y < width; ++y) {
++                unsigned int const n = ht[t].hlen[x * width + y] + extra * ((x == 15) + (y == 15));
++                if (longest < n)
++                    longest = n;
++            }
++    }
++    assert_int_equal(longest, 36);
++}
++
++#if defined(HAVE_AVX2_INTRINSICS)
++/**
++ * @brief Compare both count1 prices and the stopping point with a scalar scan.
++ * @param state Unused CMocka fixture.
++ */
++static void
++test_count1_batches(LAME_UNUSED void **state)
++{
++    lame_t gf = lame_init();
++    int ix[SAMPLES_PER_GRANULE];
++    assert_non_null(gf);
++    assert_int_equal(lame_init_params(gf), 0);
++    if (vector_implementation(gf->internal_flags) < VECTOR_IMPL_AVX2) {
++        lame_close(gf);
++        skip();
++    }
++    for (int trial = 0; trial < 512; ++trial) {
++        int const pattern = trial & 255;
++        int const n = SAMPLES_PER_GRANULE - (trial < 256 ? 0 : 2 * (pattern % 8));
++        for (int i = 0; i < n; ++i)
++            ix[i] = (pattern >> (i % 8)) & 1;
++        if (trial < 256) {
++            /* Keep every eight-bit index aligned, including the all-zero key. */
++            ix[n - 1] = 1;
++        } else {
++            /* Move the end and the first group containing a larger magnitude. */
++            if (pattern % 3)
++                ix[pattern] = pattern & 1 ? 2 : IXMAX_VAL;
++            for (int i = 0; i < pattern % 35; ++i)
++                ix[n - 1 - i] = 0;
++        }
++
++        int end, a, b;
++        int const stop = count1_avx2(ix, n, gf->internal_flags->count1_lengths, &end, &a, &b);
++        int expected_end = n;
++        while (expected_end >= 2 && (ix[expected_end - 1] | ix[expected_end - 2]) == 0)
++            expected_end -= 2;
++        assert_int_equal(end, expected_end);
++        int price32 = 0, price33 = 0;
++        int i = end;
++        for (; i >= 8; i -= 8) {
++            int key = 0, peak = 0;
++            for (int j = i - 8; j < i; ++j) {
++                peak |= ix[j];
++                key = key * 2 + (ix[j] & 1);
++            }
++            if (peak > 1)
++                break;
++            price32 += t32l[key >> 4] + t32l[key & 15];
++            price33 += t33l[key >> 4] + t33l[key & 15];
++        }
++        assert_int_equal(stop, i);
++        assert_int_equal(a, price32);
++        assert_int_equal(b, price33);
++    }
++    lame_close(gf);
++}
++#endif
++
+ int
+ main(void)
+ {
+@@ -107,6 +218,11 @@ main(void)
+         cmocka_unit_test(test_every_choosable_table_can_be_written),
+         cmocka_unit_test(test_the_table_without_codewords_maps_to_sixteen),
+         cmocka_unit_test(test_every_other_table_resolves_to_itself),
++        cmocka_unit_test(test_region_lengths),
++        cmocka_unit_test(test_longest_pair),
++#if defined(HAVE_AVX2_INTRINSICS)
++        cmocka_unit_test(test_count1_batches),
++#endif
+     };
+     return cmocka_run_group_tests(tests, NULL, NULL);
+ }
+diff --git a/test/unit/test_mp3rtp_status.sh b/test/unit/test_mp3rtp_status.sh
+index b212417..6a4df62 100644
+--- a/test/unit/test_mp3rtp_status.sh
++++ b/test/unit/test_mp3rtp_status.sh
+@@ -86,7 +86,7 @@ else
+     size=$(wc -c < "$WORK/clean-in.mp3" | tr -d ' ')
+     third=$((size / 3))
+     test "$third" -gt 0 || die "test input is too small to corrupt ($size bytes)"
+-    cp "$WORK/clean-in.mp3" "$WORK/corrupt.mp3" || die "cannot copy the test input"
++    cat "$WORK/clean-in.mp3" >"$WORK/corrupt.mp3" || die "cannot copy the test input"
+     dd if=/dev/zero of="$WORK/corrupt.mp3" bs=1 seek="$third" count="$third" \
+        conv=notrunc >/dev/null 2>&1 || die "cannot corrupt the test input"
+     cmp -s "$WORK/clean-in.mp3" "$WORK/corrupt.mp3" \
+diff --git a/test/unit/test_nogap_failures.sh b/test/unit/test_nogap_failures.sh
+index 8a1b433..aa475b3 100644
+--- a/test/unit/test_nogap_failures.sh
++++ b/test/unit/test_nogap_failures.sh
+@@ -59,7 +59,7 @@ nogap() {
+ 
+ # ------------------------------------------------------------------ control
+ for n in a b c; do
+-    cp "$WAV" "$WORK/$n.wav" || die "cannot copy $WAV"
++    cat "$WAV" >"$WORK/$n.wav" || die "cannot copy $WAV"
+ done
+ nogap "$WORK/ok" "$WORK/a.wav" "$WORK/b.wav" "$WORK/c.wav"
+ if test "$status" -eq 0 && test -s "$WORK/ok/c.mp3" \
+@@ -78,7 +78,7 @@ if "$LAME" --quiet --decode "$MP3" "$WORK/probe.wav" 2>/dev/null; then
+     for n in a c; do
+         cp "$MP3" "$WORK/$n.mp3" || die "cannot copy $MP3"
+     done
+-    cp "$MP3" "$WORK/b.mp3" || die "cannot copy $MP3"
++    cat "$MP3" >"$WORK/b.mp3" || die "cannot copy $MP3"
+     size=$(wc -c < "$WORK/b.mp3" | tr -d ' ')
+     third=$((size / 3))
+     dd if=/dev/zero of="$WORK/b.mp3" bs=1 seek="$third" count="$third" \
+diff --git a/test/unit/test_quantize_lines_vector.c b/test/unit/test_quantize_lines_vector.c
+index ac947e5..0ed28f0 100644
+--- a/test/unit/test_quantize_lines_vector.c
++++ b/test/unit/test_quantize_lines_vector.c
+@@ -275,6 +275,42 @@ test_index_boundaries(LAME_UNUSED void **state)
+         check_one(64, 0.25f, xr, adj_t, TIER_AVX512);
+ }
+ 
++/**
++ * @brief Checks the register lookup and the first index that needs a gather.
++ *
++ * Put each product just above a rounding boundary. If an index
++ * wraps to the start of a register, the wrong adjustment changes the result.
++ * A single large index in any lane must select the full table for the block.
++ *
++ * @param state cmocka fixture state (unused).
++ */
++static void
++test_small_indices(LAME_UNUSED void **state)
++{
++    FLOAT xr[34];
++    int tier;
++    if (!have_avx2() && !have_avx512())
++        skip();
++    for (tier = TIER_AVX2; tier <= TIER_AVX512; ++tier) {
++        int const width = tier == TIER_AVX2 ? 8 : 16;
++        int const limit = tier == TIER_AVX2 ? 8 : 32;
++        int i;
++        if (tier == TIER_AVX2 ? !have_avx2() : !have_avx512())
++            continue;
++        for (i = 0; i < 34; ++i) {
++            int const r = i % limit;
++            xr[i] = (FLOAT)r + (1.001f - adj_t[r]);
++        }
++        check_one(34, 1.0f, xr, adj_t, tier);
++        for (i = 0; i < width; ++i) {
++            FLOAT const saved = xr[i];
++            xr[i] = (FLOAT)limit + (1.001f - adj_t[limit]);
++            check_one(34, 1.0f, xr, adj_t, tier);
++            xr[i] = saved;
++        }
++    }
++}
++
+ /** @brief Checks input that is all zero. A silent passage produces this case. */
+ static void
+ test_all_zero(LAME_UNUSED void **state)
+@@ -492,6 +528,7 @@ main(void)
+     const struct CMUnitTest tests[] = {
+         cmocka_unit_test(test_lengths),
+         cmocka_unit_test(test_index_boundaries),
++        cmocka_unit_test(test_small_indices),
+         cmocka_unit_test(test_all_zero),
+         cmocka_unit_test(test_tiers_agree),
+         cmocka_unit_test(test_odd_length_drops_last),
+diff --git a/test/unit/test_quantize_pe.c b/test/unit/test_quantize_pe.c
+index 951d544..caf33c0 100644
+--- a/test/unit/test_quantize_pe.c
++++ b/test/unit/test_quantize_pe.c
+@@ -1,8 +1,7 @@
+ /**
+  * @file
+  * @ingroup unit_tests
+- * @brief Unit tests for turning perceptual entropy into bits
+- *        (libmp3lame/quantize_pvt.c).
++ * @brief Unit tests for masking levels and perceptual bit allocation.
+  *
+  * The encoder multiplies the perceptual entropy by a factor. This factor
+  * divides by a smoothed sum, and the sum can be near zero. So the entropy
+@@ -31,6 +30,44 @@
+ #include "lame_global_flags.h"
+ #include "quantize_pvt.h"
+ #include "reservoir.h"
++#include "psymodel.h"
++
++#ifdef USE_FAST_LOG
++/**
++ * @brief Compare every binary32 ratio used for close maskers with the original logarithm.
++ * @param state Unused CMocka fixture.
++ */
++static void
++test_mask_add_indices(LAME_UNUSED void **state)
++{
++    lame_t gf = lame_init();
++    assert_non_null(gf);
++    assert_int_equal(lame_init_params(gf), 0);
++    PsyConst_t const *const gd = gf->internal_flags->cd_psy;
++    assert_non_null(gd);
++    FLOAT const limit = (FLOAT)pow(10.0, 9.0 / 16.0);
++    unsigned int cached = 0, fallback = 0;
++    for (size_t i = 0; i < dimension_of(gd->mask_add); ++i) {
++        if (gd->mask_add[i] == UINT8_MAX)
++            ++fallback;
++        else
++            ++cached;
++    }
++    assert_true(cached && fallback);
++    for (uint32_t bits = UINT32_C(0x3f800000); bits < UINT32_C(0x40800000); ++bits) {
++        FLOAT ratio;
++        memcpy(&ratio, &bits, sizeof(bits));
++        if (ratio >= limit)
++            break;
++        int const expected = (int)FAST_LOG10_X(ratio, 16.0f);
++        int const actual = mask_add_index(gd, ratio);
++        if (actual != expected)
++            fail_msg("Ratio %g (%u) chose %d, expected %d", (double)ratio, (unsigned int)bits,
++                     actual, expected);
++    }
++    lame_close(gf);
++}
++#endif
+ 
+ /**
+  * @brief Checks that bits_in_range() truncates a count inside the range. It
+@@ -98,6 +135,9 @@ main(void)
+     const struct CMUnitTest tests[] = {
+         cmocka_unit_test(test_bits_in_range),
+         cmocka_unit_test(test_on_pe_extreme_entropy),
++#ifdef USE_FAST_LOG
++        cmocka_unit_test(test_mask_add_indices),
++#endif
+     };
+     return cmocka_run_group_tests(tests, NULL, NULL);
+ }
+diff --git a/test/unit/test_resample_decision.c b/test/unit/test_resample_decision.c
+index 8901965..c210cc0 100644
+--- a/test/unit/test_resample_decision.c
++++ b/test/unit/test_resample_decision.c
+@@ -164,6 +164,87 @@ test_equal_rates_encode(LAME_UNUSED void **state)
+     assert_true(encode_across(44100, 44100) > 0);
+ }
+ 
++/**
++ * @brief Check that neither stereo channel takes its history from the other.
++ *
++ * Compare the resampled PCM, before quantization, with two independent mono
++ * streams. The short blocks span both sides of a filter window.
++ *
++ * @param in_rate input frequency in Hz.
++ * @param out_rate output frequency in Hz.
++ */
++static void
++check_channel_history(int in_rate, int out_rate)
++{
++    static const int blocks[] = { 1, 17, 15, 2, 33, 31, 32, 64, 7, 257, 113, 333, 1, 5 };
++    lame_t session[3];
++    sample_t left[333], right[333];
++    size_t i, b;
++    int ch, distinct = 0;
++
++    for (i = 0; i < dimension_of(session); ++i) {
++        session[i] = lame_init();
++        assert_non_null(session[i]);
++        /* Keep the two mono references on the single-output filter. */
++        if (i != 0)
++            assert_int_equal(lame_set_vector_routines(session[i], "none"), 0);
++        assert_int_equal(lame_set_num_channels(session[i], i == 0 ? 2 : 1), 0);
++        assert_int_equal(lame_set_in_samplerate(session[i], in_rate), 0);
++        assert_int_equal(lame_set_out_samplerate(session[i], out_rate), 0);
++        assert_int_equal(lame_init_params(session[i]), 0);
++    }
++
++    for (b = 0; b < dimension_of(blocks); ++b) {
++        int used, count;
++        sample_t const *input[] = { left, right };
++        lame_internal_flags *const stereo = session[0]->internal_flags;
++        sample_t *output[] = { stereo->sv_enc.mfbuf[0], stereo->sv_enc.mfbuf[1] };
++
++        for (i = 0; i < (size_t)blocks[b]; ++i) {
++            left[i] = (sample_t)(b * 113 + i * 3);
++            right[i] = -(sample_t)(b * 19 + i * 127);
++        }
++        assert_int_equal(fill_buffer(stereo, output, input, blocks[b], &used, &count), 0);
++        assert_int_equal(used, blocks[b]);
++        for (ch = 0; ch < 2; ++ch) {
++            lame_internal_flags *const mono = session[ch + 1]->internal_flags;
++            sample_t const *one[] = { input[ch], NULL };
++            sample_t *ref[] = { mono->sv_enc.mfbuf[0], NULL };
++            int consumed, produced;
++
++            assert_int_equal(fill_buffer(mono, ref, one, blocks[b], &consumed, &produced), 0);
++            assert_int_equal(used, consumed);
++            assert_int_equal(count, produced);
++            if (count > 0)
++                assert_memory_equal(output[ch] + stereo->sv_enc.mf_size,
++                                    ref[0] + mono->sv_enc.mf_size, count * sizeof(sample_t));
++        }
++        if (count > 0 && memcmp(output[0] + stereo->sv_enc.mf_size,
++                                output[1] + stereo->sv_enc.mf_size, count * sizeof(sample_t)))
++            distinct = 1;
++    }
++    assert_true(distinct);
++    for (i = 0; i < dimension_of(session); ++i)
++        lame_close(session[i]);
++}
++
++/**
++ * @brief Exercise integer and fractional rate ratios in both directions.
++ * @param state unused CMocka fixture.
++ */
++static void
++test_channel_history(LAME_UNUSED void **state)
++{
++    check_channel_history(48000, 44100);
++    check_channel_history(44100, 48000);
++    check_channel_history(48000, 24000);
++    check_channel_history(22050, 44100);
++    check_channel_history(44101, 44100);
++    check_channel_history(64000, 12000);
++    check_channel_history(48000, 8000);
++    check_channel_history(44100, 22050);
++}
++
+ /**
+  * @brief Runs the resampling-decision tests.
+  * @return the number of failed tests.
+@@ -171,11 +252,10 @@ test_equal_rates_encode(LAME_UNUSED void **state)
+ int
+ main(void)
+ {
+-    const struct CMUnitTest tests[] = {
+-        cmocka_unit_test(test_decision_is_exact),
+-        cmocka_unit_test(test_near_equal_rates_encode),
+-        cmocka_unit_test(test_equal_rates_encode)
+-    };
++    const struct CMUnitTest tests[] = { cmocka_unit_test(test_decision_is_exact),
++                                        cmocka_unit_test(test_near_equal_rates_encode),
++                                        cmocka_unit_test(test_equal_rates_encode),
++                                        cmocka_unit_test(test_channel_history) };
+ 
+     return cmocka_run_group_tests(tests, NULL, NULL);
+ }
+diff --git a/test/unit/test_lametest.sh b/test/unit/test_lametest.sh
+new file mode 100644
+index 0000000..24607ea
+--- /dev/null
++++ b/test/unit/test_lametest.sh
+@@ -0,0 +1,80 @@
++#!/bin/sh
++# Exercise the comparison script with the built encoder and a single option.
++set -eu
++: "${abs_top_builddir:?}" "${abs_top_srcdir:?}"
++command -v python3 >/dev/null 2>&1 || { echo "SKIP no python3"; exit 77; }
++lame=$abs_top_builddir/frontend/lame
++test -x "$lame" || lame=$lame.exe
++test -x "$lame"
++script=$abs_top_srcdir/test/lametest.py
++work=$(mktemp -d ./test_lametest.XXXXXX)
++trap 'rm -rf "$work"' EXIT HUP INT TERM
++(
++    cd "$work"
++    cat "$abs_top_srcdir/testcase.wav" >input.wav
++    printf '%s\n' '-V2' >test.op
++    rc=0
++    python3 "$script" -m test.op input.wav "$lame"
++    test -s input.test.op.1ref.mp3
++    cp input.test.op.1ref.mp3 check-source.mp3
++    python3 "$script" test.op input.wav "$lame"
++    printf '%s\n' '-b 128 -t' >test.op
++    python3 "$script" test.op input.wav "$lame" "$lame"
++    if ! cmp -s check-source.mp3 input.test.op.1ref.mp3; then
++        echo "FAIL two-build comparison changed the saved reference"
++        rc=1
++    fi
++    if python3 "$script" test.op input.wav "$lame"; then
++        echo "FAIL the reference has a different bitrate and tag"
++        rc=1
++    fi
++    printf '%s\n' '-V2' >test.op
++
++    # Some builds cannot decode. Others replace .mp3 with .wav by default.
++    if "$lame" --quiet --decode input.test.op.1ref.mp3 check.wav; then
++        if ! python3 "$script" -w test.op input.wav "$lame" "$lame"; then
++            echo "FAIL comparing two successful decodes"
++            rc=1
++        fi
++    fi
++    # A failed decode must never compare stale output left by a prior run.
++    cp input.wav input.test.op.1.mp3.wav
++    cp input.wav input.test.op.1ref.mp3.wav
++    : >input.test.op.1ref.mp3
++    if python3 "$script" -w test.op input.wav "$lame"; then
++        echo "FAIL a missing stream passed the decoded comparison"
++        rc=1
++    fi
++
++    # LAME can finish a partial MP3 before returning an error. Use raw stereo
++    # samples ending with a single left channel to exercise this path.
++    printf '%s\n' '-r -m s --bitwidth 16' >test.op
++    printf '\000\000' >>input.wav
++    if ! "$lame" --quiet -r -m s --bitwidth 16 input.wav partial.mp3 && test -s partial.mp3; then
++        if python3 "$script" test.op input.wav "$lame" "$lame"; then
++            echo "FAIL two failed encodes with matching output passed"
++            rc=1
++        fi
++    fi
++
++    printf '%s\n' '--invalid-option-for-this-test' >test.op
++    cp check-source.mp3 input.test.op.1ref.mp3
++    if python3 "$script" -m test.op input.wav "$lame"; then
++        echo "FAIL failed reference generation returned success"
++        rc=1
++    fi
++    if ! cmp -s check-source.mp3 input.test.op.1ref.mp3; then
++        echo "FAIL failed reference generation replaced a good reference"
++        rc=1
++    fi
++    if python3 "$script" test.op input.wav "$lame" missing-encoder; then
++        echo "FAIL a missing encoder passed"
++        rc=1
++    fi
++    : >test.op
++    if python3 "$script" test.op input.wav "$lame" "$lame"; then
++        echo "FAIL empty test set passed"
++        rc=1
++    fi
++    exit "$rc"
++)
+diff --git a/misc/lame_batch.py b/misc/lame_batch.py
+new file mode 100755
+index 0000000..079aefb
+--- /dev/null
++++ b/misc/lame_batch.py
+@@ -0,0 +1,248 @@
++#!/usr/bin/env python3
++"""Convert independent tracks with a selected LAME executable.
++
++    python3 misc/lame_batch.py --encoder ./frontend/lame -j 8 -V2 -o mp3 album
++
++Uses the Python 3.9+ standard library. FLAC and Vorbis use ffmpeg and
++ffprobe for fallback detection. A destination must support hard links for atomic publication.
++The converter never deletes inputs or replaces an existing MP3. Completed
++tracks stay in place if a different track fails.
++"""
++import argparse
++from concurrent.futures import ThreadPoolExecutor, as_completed
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++from tempfile import TemporaryDirectory
++
++
++EXTENSIONS = {".flac", ".ogg", ".wav"}
++ERRORS = (OSError, ValueError, subprocess.CalledProcessError)
++# Output sample rates in kHz and the corresponding MP3 frame bitrates in kbps.
++# Keep these in sync with samplerate_table and bitrate_table in tables.c.
++RATES = (
++    ((32, 44.1, 48), (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)),
++    ((16, 22.05, 24), (8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)),
++    ((8, 11.025, 12), (8, 16, 24, 32, 40, 48, 56, 64)),
++)
++
++
++def plan(inputs, output):
++    """Check the entire output namespace before starting a conversion."""
++    tracks = {}
++    for path in inputs:
++        if path.is_dir():
++            files = sorted(f for f in path.iterdir()
++                           if f.is_file() and f.suffix.lower() in EXTENSIONS)
++        elif path.is_file() and path.suffix.lower() in EXTENSIONS:
++            files = [path]
++        else:
++            raise ValueError(f"Expected a WAV, FLAC, Ogg Vorbis file or directory: {path}")
++        if not files:
++            raise ValueError(f"No supported files in {path}")
++        for source in files:
++            dest = output / (source.stem + ".mp3")
++            key = dest.name.casefold()
++            if key in tracks or os.path.lexists(dest):
++                raise ValueError(f"Duplicate or existing destination: {dest}")
++            tracks[key] = (source.absolute(), dest)
++    return tracks.values()
++
++
++def probe(source):
++    """Read the first audio stream's properties without decoding the track."""
++    details = subprocess.check_output([
++        "ffprobe", "-v", "error", "-select_streams", "a:0", "-of", "json",
++        "-show_entries", "stream=codec_name,sample_rate,channels,bits_per_raw_sample,duration",
++        source,
++    ])
++    streams = json.loads(details).get("streams")
++    if not streams:
++        raise ValueError(f"No audio stream in {source}")
++    return streams[0]
++
++
++def header_info(source):
++    """Read common single-stream headers. Leave other layouts to ffprobe."""
++    with source.open("rb") as src:
++        head = src.read(58)
++        if len(head) != 58:
++            return None
++        if head[:4] == b"fLaC" and head[4] in (0, 128) and head[5:8] == b"\0\0\x22":
++            # The first metadata block is the 34-byte FLAC STREAMINFO.
++            # Rate, channels minus one, depth minus one and sample count
++            # occupy 20, 3, 5 and 36 consecutive bits.
++            fields = int.from_bytes(head[18:26], "big")
++            rate = fields >> 44
++            channels = ((fields >> 41) & 7) + 1
++            depth = ((fields >> 36) & 31) + 1
++            samples = fields & ((1 << 36) - 1)
++            if rate and samples and channels <= 2 and depth in (16, 24):
++                return {"codec_name": "flac", "channels": channels,
++                        "bits_per_raw_sample": str(depth), "duration": samples / rate}
++            return None
++
++        # Accept a single 30-byte Vorbis identification packet on the
++        # opening page and an end page from the same logical stream.
++        if (head[:14] != b"OggS\x00\x02" + bytes(8) or head[18:22] != bytes(4)
++                or head[26:39] != b"\x01\x1e\x01vorbis" + bytes(4) or head[57] != 1):
++            return None
++        channels = head[39]
++        rate = int.from_bytes(head[40:44], "little")
++        if channels not in (1, 2) or not rate:
++            return None
++        # A page has a 27-byte header and at most 255 segments, each
++        # described by one byte and containing at most 255 payload bytes.
++        max_page = 27 + 255 * 256
++        src.seek(max(len(head), os.fstat(src.fileno()).st_size - max_page))
++        tail = src.read(max_page)
++        pos = tail.rfind(b"OggS")
++        if pos < 0 or len(tail) - pos < 27:
++            return None
++        page = tail[pos:]
++        if page[4:6] not in (b"\x00\x04", b"\x00\x05") or page[14:18] != head[14:18]:
++            return None
++        end = 27 + page[26]
++        if not page[26] or end + sum(page[27:end]) != len(page):
++            return None
++        samples = int.from_bytes(page[6:14], "little", signed=True)
++        if samples > 0:
++            return {"codec_name": "vorbis", "channels": channels, "duration": samples / rate}
++        return None
++
++
++def decoder_command(source, info):
++    """Decode to a WAV pipe with the input rate, channels and sample precision."""
++    if info["codec_name"] == "vorbis":
++        fmt = "pcm_f32le"
++    elif info["codec_name"] == "flac":
++        fmt = {"16": "pcm_s16le", "24": "pcm_s24le"}.get(info.get("bits_per_raw_sample"))
++        if not fmt:
++            raise ValueError(f"Expected 16-bit or 24-bit FLAC in {source}")
++    else:
++        raise ValueError(f"Expected FLAC or Ogg Vorbis in {source}")
++    return [
++        "ffmpeg", "-nostdin", "-n", "-v", "error", "-xerror", "-threads", "1", "-i", source,
++        "-map", "0:a:0", "-map_metadata", "-1", "-c:a", fmt, "-fflags", "+bitexact",
++        "-f", "wav", "pipe:1",
++    ]
++
++
++def inspect(track):
++    """Estimate duration for scheduling, without requiring FFmpeg for WAV."""
++    source, dest = track
++    if source.suffix.lower() == ".wav":
++        return source.stat().st_size / 176400, source, dest, None
++    info = header_info(source) or probe(source)
++    if info.get("channels") not in (1, 2):
++        raise ValueError(f"Expected mono or stereo input: {source}")
++    duration = info.get("duration", "N/A")
++    return (0 if duration == "N/A" else float(duration)), source, dest, decoder_command(source, info)
++
++
++def check_wave(path):
++    """Catch incomplete RIFF files even when the encoder accepts a short read."""
++    with path.open("rb") as reader:
++        header = reader.read(12)
++        length = os.fstat(reader.fileno()).st_size
++    if header[:4] != b"RIFF" or header[8:] != b"WAVE":
++        raise ValueError("Expected a RIFF WAV input")
++    if int.from_bytes(header[4:8], "little") + 8 > length:
++        raise ValueError("Truncated WAV input")
++
++
++def convert(track, encoder, flags):
++    """Only publish a complete, nonempty MP3. A concurrent writer wins safely."""
++    _, source, dest, decoder = track
++    with TemporaryDirectory(dir=dest.parent, prefix=".lame-") as tmp:
++        mp3 = Path(tmp) / "track.mp3"
++        command = [encoder, "--quiet", *flags]
++        if decoder is None:
++            check_wave(source)
++            subprocess.run([*command, source, mp3], check=True, stdin=subprocess.DEVNULL)
++        else:
++            # Keep MP3 output seekable so LAME can finalize the VBR and gapless tags.
++            with subprocess.Popen(decoder, stdout=subprocess.PIPE) as pipe:
++                with pipe.stdout:
++                    subprocess.run([*command, "-", mp3], stdin=pipe.stdout, check=True)
++                # LAME can finalize a partial track when its input pipe closes.
++                if pipe.wait():
++                    raise subprocess.CalledProcessError(pipe.returncode, decoder)
++        if not mp3.stat().st_size:
++            raise ValueError("Encoder returned an empty file")
++        os.link(mp3, dest)
++
++
++def main():
++    """Run bounded, independent encoder processes, one per track."""
++    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
++    parser = argparse.ArgumentParser(
++        description="Convert WAV, FLAC and Ogg Vorbis to MP3. Existing outputs are never replaced.",
++        epilog="FLAC and Vorbis use ffmpeg and fall back to ffprobe for other headers. Source tags are omitted.",
++    )
++    parser.add_argument("--encoder", type=Path, required=True, help="path to this build's LAME CLI")
++    parser.add_argument("-o", "--output-dir", type=Path, required=True)
++    parser.add_argument("-j", "--jobs", type=int, default=min(8, cpus or 1),
++                        help="parallel tracks (default: %(default)s)")
++    rate = parser.add_mutually_exclusive_group()
++    rate.add_argument("-V", type=float, metavar="QUALITY", help="VBR quality (default: 2)")
++    rate.add_argument("-b", type=int, metavar="KBPS", help="constant bitrate")
++    rate.add_argument("--abr", type=int, metavar="KBPS", help="average bitrate")
++    parser.add_argument("--resample", type=float, metavar="RATE",
++                        help="MP3 sample rate in kHz or Hz (e.g. 44.1 or 44100)")
++    parser.add_argument("inputs", type=Path, nargs="+", help="files or directories (one level)")
++    args = parser.parse_args()
++
++    # Keep the path to a libtool wrapper intact, including any symlinks.
++    encoder = args.encoder.absolute()
++    if not encoder.is_file() or not os.access(encoder, os.X_OK):
++        parser.error(f"Cannot execute {encoder}")
++    if args.jobs < 1:
++        parser.error("--jobs must be positive")
++    khz = args.resample
++    if khz is not None and khz >= 1000:
++        khz /= 1000
++    allowed = {br for rates, bitrates in RATES if khz is None or khz in rates
++               for br in bitrates}
++    if not allowed:
++        parser.error("Unsupported MP3 sample rate")
++    if args.b is not None:
++        if args.b not in allowed:
++            parser.error(f"Choose a supported bitrate in kbps from {sorted(allowed)}")
++        flags = ["-b", str(args.b)]
++    elif args.abr is not None:
++        if not min(allowed) <= args.abr <= max(allowed):
++            parser.error(f"Choose --abr between {min(allowed)} and {max(allowed)} kbps")
++        flags = ["--abr", str(args.abr)]
++    else:
++        quality = 2 if args.V is None else args.V
++        if not 0 <= quality < 10:
++            parser.error("-V must be in [0, 10)")
++        flags = ["-V", str(quality)]
++    if khz is not None:
++        flags += ["--resample", str(khz)]
++
++    failed = 0
++    try:
++        tracks = plan(args.inputs, args.output_dir.absolute())
++        with ThreadPoolExecutor(max_workers=min(args.jobs, len(tracks))) as pool:
++            # Start longer tracks first to reduce idle time at the end.
++            order = sorted(pool.map(inspect, tracks), key=lambda item: item[0], reverse=True)
++            args.output_dir.mkdir(parents=True, exist_ok=True)
++            pending = {pool.submit(convert, t, encoder, flags): t[1] for t in order}
++            for future in as_completed(pending):
++                try:
++                    future.result()
++                except ERRORS as exc:
++                    print(f"{pending[future]}: {exc}", file=sys.stderr)
++                    failed += 1
++    except ERRORS as exc:
++        parser.error(str(exc))
++    print(f"Converted {len(tracks) - failed}/{len(tracks)} tracks to {args.output_dir}")
++    return int(bool(failed))
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/misc/test_lame_batch.py b/misc/test_lame_batch.py
+new file mode 100644
+index 0000000..34d7687
+--- /dev/null
++++ b/misc/test_lame_batch.py
+@@ -0,0 +1,202 @@
++"""Integration checks for the optional batch converter. Set LAME to a built CLI."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++from unittest.mock import patch
++
++
++HERE = Path(__file__).resolve().parent
++LAME = Path(os.environ.get("LAME", HERE.parent / "frontend/lame")).resolve()
++WAVE = HERE.parent / "testcase.wav"
++
++
++class ConvertTest(unittest.TestCase):
++    def setUp(self):
++        work = tempfile.TemporaryDirectory()
++        self.addCleanup(work.cleanup)
++        self.root = Path(work.name)
++        self.source = self.root / "album"
++        self.source.mkdir()
++        self.output = self.root / "mp3"
++
++    def convert(self, *args, success=True, encoder=LAME, env=None):
++        """Invoke the command as a user would, including its output checks."""
++        proc = subprocess.run(
++            [sys.executable, "-B", HERE / "lame_batch.py", "--encoder", encoder,
++             "-o", self.output, *args],
++            capture_output=True, text=True, timeout=30, cwd=self.root, env=env,
++        )
++        self.assertEqual(proc.returncode == 0, success, proc.stderr)
++        self.assertNotIn("Traceback", proc.stderr)
++        return proc
++
++    def test_parallel_matches_direct(self):
++        names = ["01 artist's song", "-02 $a & b", "03 étude"]
++        for name in names:
++            shutil.copyfile(WAVE, self.source / (name + ".WAV"))
++        (self.source / "cover.txt").write_text("ignored")
++        self.convert("-j", "2", self.source)
++        ref = self.root / "single.mp3"
++        subprocess.run([LAME, "--quiet", "-V2", WAVE, ref], check=True)
++        self.assertEqual({p.stem for p in self.output.iterdir()}, set(names))
++        for track in self.output.iterdir():
++            self.assertEqual(track.read_bytes(), ref.read_bytes())
++        for name in names:
++            self.assertEqual((self.source / (name + ".WAV")).read_bytes(), WAVE.read_bytes())
++
++    def test_cbr_and_resample_match_direct(self):
++        self.convert("-b", "64", "--resample", "22.05", WAVE)
++        ref = self.root / "single.mp3"
++        subprocess.run([LAME, "--quiet", "-b", "64", "--resample", "22.05", WAVE, ref],
++                       check=True)
++        self.assertEqual((self.output / "testcase.mp3").read_bytes(), ref.read_bytes())
++
++    @unittest.skipUnless(shutil.which("ffprobe") and shutil.which("ffmpeg"), "requires FFmpeg")
++    def test_standard_headers_match_probe(self):
++        from lame_batch import decoder_command, inspect, probe
++
++        formats = [("16.flac", ["-c:a", "flac", "-sample_fmt", "s16"]),
++                   ("24.flac", ["-c:a", "flac", "-sample_fmt", "s32"])]
++        codecs = subprocess.check_output(["ffmpeg", "-v", "error", "-encoders"])
++        if b"libvorbis" in codecs:
++            formats.append(("mono.ogg", ["-c:a", "libvorbis", "-ac", "1"]))
++        for name, options in formats:
++            with self.subTest(name=name):
++                src = self.source / name
++                subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", WAVE, *options, src],
++                               check=True)
++                expected = probe(src)
++                track = (src, self.output / "track.mp3")
++                with patch("lame_batch.probe", side_effect=AssertionError("extra ffprobe process")):
++                    duration, _, _, command = inspect(track)
++                self.assertAlmostEqual(duration, float(expected["duration"]), delta=1e-6)
++                self.assertEqual(command, decoder_command(src, expected))
++
++                # A truncated header or unmatched last page must use the general probe.
++                data = src.read_bytes()
++                if name.endswith(".ogg"):
++                    end = data.rindex(b"OggS")
++                    data = data[:end + 14] + bytes([data[end + 14] ^ 1]) + data[end + 15:]
++                else:
++                    data = data[:25]
++                src.write_bytes(data)
++                with patch("lame_batch.probe", return_value=expected) as fallback:
++                    inspect(track)
++                    fallback.assert_called_once_with(src)
++
++    @unittest.skipUnless(shutil.which("ffprobe") and shutil.which("ffmpeg"), "requires FFmpeg")
++    def test_local_recordings_match_direct(self):
++        from lame_batch import probe
++        by_format = {}
++        for source in sorted((HERE.parent / "test-media").glob("*")):
++            if source.suffix.lower() in (".flac", ".ogg"):
++                info = probe(source)
++                key = info["codec_name"], info.get("bits_per_raw_sample")
++                by_format.setdefault(key, source)
++        if not by_format:
++            self.skipTest("no local recordings")
++        self.convert("-j", "3", "--abr", "96", *by_format.values())
++        for source in by_format.values():
++            pcm = self.root / "single.wav"
++            ref = self.root / "single.mp3"
++            info = probe(source)
++            fmt = {"16": "pcm_s16le", "24": "pcm_s24le"}.get(
++                info.get("bits_per_raw_sample"), "pcm_f32le")
++            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", source,
++                            "-map", "0:a:0", "-map_metadata", "-1", "-c:a", fmt,
++                            "-fflags", "+bitexact", pcm], check=True)
++            subprocess.run([LAME, "--quiet", "--abr", "96", pcm, ref], check=True)
++            self.assertEqual((self.output / (source.stem + ".mp3")).read_bytes(), ref.read_bytes())
++            pcm.unlink()
++            ref.unlink()
++
++    @unittest.skipUnless(os.name == "posix", "uses shell fixtures")
++    def test_stream_decoder_failure_is_not_published(self):
++        # A decoder may emit an entire WAV and then report a failed integrity check.
++        source = self.source / "track.flac"
++        source.touch()
++        for program, script in (
++            ("ffprobe", """echo '{"streams":[{"codec_name":"flac","channels":2,"bits_per_raw_sample":"16"}]}'"""),
++            ("ffmpeg", 'for last do :; done\n'
++                       'if test "$last" = pipe:1; then cat "$INPUT_WAVE"; else cp "$INPUT_WAVE" "$last"; fi\n'
++                       'exit 1'),
++            ("encoder", 'for arg do input=$last; last=$arg; done\n'
++                        'test "$input" = - || exit 93\n'
++                        'cat > "$last" && touch encoder-finished'),
++        ):
++            exe = self.root / program
++            exe.write_text("#!/bin/sh\n" + script + "\n")
++            exe.chmod(0o700)
++        env = dict(os.environ, INPUT_WAVE=str(WAVE),
++                   PATH=str(self.root) + os.pathsep + os.environ["PATH"])
++        self.convert(source, success=False, encoder=self.root / "encoder", env=env)
++        self.assertTrue((self.root / "encoder-finished").exists())
++        self.assertFalse(list(self.output.iterdir()))
++
++    def test_existing_output_stops_the_batch(self):
++        self.output.mkdir()
++        keep = self.output / "testcase.mp3"
++        keep.write_bytes(b"keep")
++        other = self.source / "new.wav"
++        shutil.copyfile(WAVE, other)
++        self.convert(other, WAVE, success=False)
++        self.assertEqual(list(self.output.iterdir()), [keep])
++        self.assertEqual(keep.read_bytes(), b"keep")
++
++    def test_duplicate_stems_stop_the_batch(self):
++        other = self.source / "TestCase.WAV"
++        shutil.copyfile(WAVE, other)
++        self.convert(other, WAVE, success=False)
++        self.assertFalse(list(self.output.glob("*")))
++
++    def test_invalid_input_and_options(self):
++        for args in [(self.source,), ("-j", "0", WAVE), ("-V2", "-b128", WAVE),
++                     ("-Vnan", WAVE), ("-b0", WAVE), ("--resample", "nan", WAVE),
++                     (self.root / "missing.wav",), (HERE / "test_lame_batch.py",)]:
++            with self.subTest(args=args):
++                self.convert(*args, success=False)
++                self.assertFalse(list(self.output.glob("*")))
++
++    def test_reject_silent_rate_changes(self):
++        # The CLI can accept an invalid rate by falling back to another one.
++        for args in [("--resample", "50"), ("--resample", "44.9"),
++                     ("--abr", "7"), ("--abr", "321"), ("-b", "127")]:
++            with self.subTest(args=args):
++                self.convert(*args, WAVE, success=False)
++                self.assertFalse(self.output.exists())
++
++    def test_rate_in_hz(self):
++        self.convert("--resample", "48000", "-V0", WAVE)
++        ref = self.root / "single.mp3"
++        subprocess.run([LAME, "--quiet", "--resample", "48", "-V0", WAVE, ref],
++                       check=True)
++        self.assertEqual((self.output / "testcase.mp3").read_bytes(), ref.read_bytes())
++
++    def test_bad_wav_does_not_publish_partial_file(self):
++        bad = self.source / "broken.wav"
++        bad.write_bytes(WAVE.read_bytes()[:140])
++        self.convert("-j", "2", WAVE, bad, success=False)
++        self.assertEqual(list(self.output.iterdir()), [self.output / "testcase.mp3"])
++
++    @unittest.skipUnless(os.name == "posix", "uses a shell fixture")
++    def test_child_failure_empty_output_and_late_collision(self):
++        child = self.root / "fake-encoder"
++        target = self.output / "testcase.mp3"
++        for commands in ('printf partial > "$last"; exit 1', ': > "$last"',
++                         'printf candidate > "$last"; printf keep > mp3/testcase.mp3'):
++            with self.subTest(commands=commands):
++                child.write_text('#!/bin/sh\nfor last do :; done\n' + commands + '\n')
++                child.chmod(0o700)
++                self.convert(WAVE, success=False, encoder=child)
++                if "keep" in commands:
++                    self.assertEqual(target.read_bytes(), b"keep")
++                    target.unlink()
++                self.assertFalse(list(self.output.iterdir()))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/unit/test_abi_exports.sh b/test/unit/test_abi_exports.sh
+new file mode 100755
+index 0000000..08f53b0
+--- /dev/null
++++ b/test/unit/test_abi_exports.sh
+@@ -0,0 +1,55 @@
++#!/bin/sh
++# Exercise the PE export check without requiring a cross compiler.
++# Part of the LAME distribution.  No warranty; see COPYING.
++
++set -eu
++if command -v dumpbin >/dev/null 2>&1; then
++	echo "dumpbin takes precedence over objdump"
++	exit 77
++fi
++work=$(mktemp -d)
++trap 'rm -rf "$work"' EXIT HUP INT TERM
++export PATH="$work:$PATH"
++cat >"$work/objdump" <<'EOF'
++#!/bin/sh
++test "$1" = -p || exit 1
++cat "$2"
++EOF
++chmod +x "$work/objdump"
++printf 'lame_init\nlame_close\n' >"$work/libmp3lame.sym"
++printf 'EXPORTS\nlame_init @1\nlame_close @2\n' >"$work/lame.def"
++
++check_exports() {
++	sh "$abs_top_srcdir/maintainer/abicheck.sh" -b "$work" -i "$work" >"$work/log"
++}
++
++dll=$work/libmp3lame-0.dll
++for format in old gnu llvm; do
++	case $format in
++		old)
++			printf '[Ordinal/Name Pointer] Table\n\t[   0] lame_init\n\t[   1] lame_close\n'
++			;;
++		gnu)
++			# The address table also has bracketed indices but no symbol names.
++			printf '\t[   0] +base[   1] 00001000 Export RVA\n\n'
++			printf '[Ordinal/Name Pointer] Table -- Ordinal Base 1\n'
++			printf '\t       Ordinal  Hint Name\n'
++			printf '\t[   0] +base[   1]  0000 lame_init\n'
++			printf '\t[   1] +base[   2]  0001 lame_close\n'
++			;;
++		llvm)
++			printf 'Export Table:\n Ordinal base: 1\n Ordinal  RVA  Name\n'
++			printf '   1  0x1000  lame_init\n   2  0x2000  lame_close\n'
++			;;
++	esac >"$dll"
++	check_exports
++	grep -q 'PASS  2 symbols, matching lame.def' "$work/log" || { cat "$work/log"; exit 1; }
++	sed 's/lame_close/lame_private/' "$dll" >"$work/bad"
++	mv "$work/bad" "$dll"
++	if check_exports; then
++		echo "Accepted a broken export table in $format format"
++		exit 1
++	fi
++	grep -q 'exported but not in the contract: lame_private' "$work/log"
++	grep -q 'in the contract but not exported: lame_close' "$work/log"
++done

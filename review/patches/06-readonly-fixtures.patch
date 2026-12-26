@@ -1,0 +1,48 @@
+diff --git a/test/unit/test_exit_status.sh b/test/unit/test_exit_status.sh
+index b5a3dbc..891f504 100644
+--- a/test/unit/test_exit_status.sh
++++ b/test/unit/test_exit_status.sh
+@@ -59,7 +59,7 @@ fi
+ size=$(wc -c < "$WORK/clean.mp3" | tr -d ' ')
+ third=$((size / 3))
+ test "$third" -gt 0 || die "test input is too small to corrupt ($size bytes)"
+-cp "$WORK/clean.mp3" "$WORK/corrupt.mp3" || die "cannot copy the test input"
++cat "$WORK/clean.mp3" >"$WORK/corrupt.mp3" || die "cannot copy the test input"
+ dd if=/dev/zero of="$WORK/corrupt.mp3" bs=1 seek="$third" count="$third" \
+    conv=notrunc >/dev/null 2>&1 || die "cannot corrupt the test input"
+ 
+diff --git a/test/unit/test_mp3rtp_status.sh b/test/unit/test_mp3rtp_status.sh
+index b212417..6a4df62 100644
+--- a/test/unit/test_mp3rtp_status.sh
++++ b/test/unit/test_mp3rtp_status.sh
+@@ -86,7 +86,7 @@ else
+     size=$(wc -c < "$WORK/clean-in.mp3" | tr -d ' ')
+     third=$((size / 3))
+     test "$third" -gt 0 || die "test input is too small to corrupt ($size bytes)"
+-    cp "$WORK/clean-in.mp3" "$WORK/corrupt.mp3" || die "cannot copy the test input"
++    cat "$WORK/clean-in.mp3" >"$WORK/corrupt.mp3" || die "cannot copy the test input"
+     dd if=/dev/zero of="$WORK/corrupt.mp3" bs=1 seek="$third" count="$third" \
+        conv=notrunc >/dev/null 2>&1 || die "cannot corrupt the test input"
+     cmp -s "$WORK/clean-in.mp3" "$WORK/corrupt.mp3" \
+diff --git a/test/unit/test_nogap_failures.sh b/test/unit/test_nogap_failures.sh
+index 8a1b433..aa475b3 100644
+--- a/test/unit/test_nogap_failures.sh
++++ b/test/unit/test_nogap_failures.sh
+@@ -59,7 +59,7 @@ nogap() {
+ 
+ # ------------------------------------------------------------------ control
+ for n in a b c; do
+-    cp "$WAV" "$WORK/$n.wav" || die "cannot copy $WAV"
++    cat "$WAV" >"$WORK/$n.wav" || die "cannot copy $WAV"
+ done
+ nogap "$WORK/ok" "$WORK/a.wav" "$WORK/b.wav" "$WORK/c.wav"
+ if test "$status" -eq 0 && test -s "$WORK/ok/c.mp3" \
+@@ -78,7 +78,7 @@ if "$LAME" --quiet --decode "$MP3" "$WORK/probe.wav" 2>/dev/null; then
+     for n in a c; do
+         cp "$MP3" "$WORK/$n.mp3" || die "cannot copy $MP3"
+     done
+-    cp "$MP3" "$WORK/b.mp3" || die "cannot copy $MP3"
++    cat "$MP3" >"$WORK/b.mp3" || die "cannot copy $MP3"
+     size=$(wc -c < "$WORK/b.mp3" | tr -d ' ')
+     third=$((size / 3))
+     dd if=/dev/zero of="$WORK/b.mp3" bs=1 seek="$third" count="$third" \
