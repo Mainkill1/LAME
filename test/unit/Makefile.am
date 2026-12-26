@@ -51,6 +51,7 @@ endif
 TESTS = $(check_PROGRAMS)
 
 TESTS += test_pkgconfig.sh
+TESTS += test_abi_exports.sh
 
 # The frontend's exit status on a failed read, its rejection of
 # --swap-channel for a mono input, the range --preset names in its error
@@ -636,7 +637,7 @@ EXTRA_DIST += test_unused.h test_fixture.h test_mem.h test_esc_cases.h \
 # Likewise the pkg-config test: it is a TESTS entry rather than a _SOURCES
 # file, and it is inside the --enable-unit-tests conditional, so neither route
 # would put it in the tarball on its own.
-EXTRA_DIST += test_pkgconfig.sh
+EXTRA_DIST += test_pkgconfig.sh test_abi_exports.sh
 
 # And the frontend tests, for the same two reasons.
 EXTRA_DIST += test_exit_status.sh test_swap_channel.sh test_pipe_length.sh test_mp3rtp_status.sh \

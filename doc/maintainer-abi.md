@@ -28,6 +28,12 @@ document the ABI, they define it. A symbol that is removed from a list can no
 longer be called. A symbol that is added to one file and not to the other is
 exported on one platform only.
 
+The MSVC build uses `lame.def` directly. MinGW builds using libtool read
+`libmp3lame.sym` and generate their own definition file. The configure
+probe for `-export-symbols` needs the same `-no-undefined` flag as the
+library link. Without it libtool can reject the probe on Windows and
+the linker can then export private functions as well.
+
 ## The three checks
 
 The three checks run in one pass. Each check looks deeper than the one before,
@@ -74,6 +80,10 @@ compares it with the list for this platform. It uses `nm -D` on ELF, `nm -gU`
 on Mach-O, and `dumpbin /exports` or `objdump -p` on a DLL. Names that the
 linker generates (`_init`, `_end`, `DllMain`, ...) are not part of the
 interface, so the check removes them before the comparison.
+
+For a cross-built DLL you can run the check on the build host. Both GNU
+and LLVM `objdump` can read the export names. Check that the exports
+line says `PASS` and reports the expected number of names.
 
 This check finds what the first check cannot see: the list and the library
 differ because a function was renamed, made static, or compiled out by a

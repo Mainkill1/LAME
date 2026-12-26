@@ -89,7 +89,7 @@ _LAME_EOF
 		if ./libtool --tag=CC --mode=compile ${CC} ${CFLAGS} -c conftest_el.c \
 			>&AS_MESSAGE_LOG_FD 2>&1 &&
 		   ./libtool --tag=CC --mode=link ${CC} ${CFLAGS} ${LDFLAGS} \
-			-o libconftest_el.la -rpath /usr/lib \
+			-no-undefined -o libconftest_el.la -rpath /usr/lib \
 			-export-symbols conftest_el.sym conftest_el.lo \
 			>&AS_MESSAGE_LOG_FD 2>&1; then
 			lame_cv_export_list=yes

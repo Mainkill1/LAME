@@ -207,9 +207,15 @@ read_exports() {
 					awk '/ordinal[[:space:]]+hint/ { on = 1; next }
 					     on && NF >= 4 && $1 ~ /^[0-9]+$/ { print $NF }'
 			else
-				# binutils reports the same table as "[N] name".
+				# GNU objdump also prints bracketed indices in the address
+				# table. Read only the name table, with or without hints.
+				# LLVM prints the ordinal, RVA and name instead.
 				objdump -p "$lib" |
-					awk '/^\[[[:space:]]*[0-9]+\]/ { print $NF }'
+					awk '/^[[:space:]]*\[Ordinal\/Name Pointer\] Table/ { gnu = 1; next }
+					     $1 == "Ordinal" && $2 == "RVA" && $3 == "Name" { llvm = 1; next }
+					     NF == 0 { gnu = llvm = 0 }
+					     gnu && /^[[:space:]]*\[[[:space:]]*[0-9]+\]/ { print $NF }
+					     llvm && NF >= 3 && $1 ~ /^[0-9]+$/ && $2 ~ /^0x/ { print $3 }'
 			fi
 			;;
 	esac | drop_linker_symbols | sed '/^$/d' | sort -u

@@ -1089,7 +1089,7 @@ AM_CPPFLAGS = @LAME_CPPFLAGS@
 TEST_EXTENSIONS = .sh
 SH_LOG_COMPILER = $(SHELL)
 @ENABLE_UNIT_TESTS_TRUE@TESTS = $(check_PROGRAMS) test_pkgconfig.sh \
-@ENABLE_UNIT_TESTS_TRUE@	$(am__append_4) $(am__append_5)
+@ENABLE_UNIT_TESTS_TRUE@	test_abi_exports.sh $(am__append_4) $(am__append_5)
 
 # Every test here links libmp3lame, and every one of them has to load the copy
 # this build just produced - not one the host happens to have installed. That
@@ -1694,7 +1694,7 @@ EXTRA_DIST = test_choose_table_vector.c test_quantize_lines_vector.c \
 	test_calc_sfb_noise_vector.c test_choose_table_neon.c \
 	test_rtp_socket.c test_unused.h test_fixture.h test_mem.h \
 	test_esc_cases.h test_cpu_probe.h test_bytes.h test_report.h \
-	test_float_bits.h test_encode.h test_pkgconfig.sh \
+	test_float_bits.h test_encode.h test_pkgconfig.sh test_abi_exports.sh \
 	test_exit_status.sh test_swap_channel.sh test_pipe_length.sh \
 	test_mp3rtp_status.sh test_preset_range.sh test_nogap_files.sh \
 	test_brhist_cbr.sh test_nogap_failures.sh test_decode_swap.sh \
